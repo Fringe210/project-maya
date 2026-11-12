@@ -95,11 +95,11 @@ GlmExpertHelper::~GlmExpertHelper() {
 bool GlmExpertHelper::open(int device, int n_embd, int n_ff,
                            const std::vector<std::pair<void*, size_t>>& regions, std::string& err, bool exl3) {
     close();
-    if (const char* selected=std::getenv("STRATA_GLM_HIP_HELPER"); selected && std::strcmp(selected,"off")) {
+    if (const char* selected=std::getenv("MAYA_GLM_HIP_HELPER"); selected && std::strcmp(selected,"off")) {
         if (exl3) { err = "GLM HIP helper supports native GGUF experts only"; return false; }
         hip_=std::make_unique<GlmHipHelper>();
         std::filesystem::path dll;
-        if(const char* path=std::getenv("STRATA_GLM_HIP_HELPER_DLL"))dll=path;
+        if(const char* path=std::getenv("MAYA_GLM_HIP_HELPER_DLL"))dll=path;
         else {
 #if defined(_WIN32)
             char exe_path[32768];GetModuleFileNameA(nullptr,exe_path,sizeof exe_path);dll=std::filesystem::path(exe_path).parent_path()/"maya-hhelper.dll";
@@ -150,9 +150,9 @@ bool GlmExpertHelper::open(int device, int n_embd, int n_ff,
     plan_.plan_w = (float*) take(8 * sizeof(float));
     plan_.cpu_flag = (int*) take(64);
     if (!check(cudaMemset(plan_.cpu_flag, 0, 64), "helper flags", err, device)) return false;
-    // zero-copy on an integrated helper (the Qwen helper's STRATA_REMOTE_ZEROCOPY pattern): its device reads the host's
+    // zero-copy on an integrated helper (the Qwen helper's MAYA_REMOTE_ZEROCOPY pattern): its device reads the host's
     // memory as its own, so the input, the plan and the result stay in one mapped pinned block
-    const char* zc = std::getenv("STRATA_GLM_HELPER_ZEROCOPY");
+    const char* zc = std::getenv("MAYA_GLM_HELPER_ZEROCOPY");
     if (integrated_ && !(zc != nullptr && zc[0] == '0')) {
         const size_t xb = (size_t) n_embd * sizeof(float);
         void* block = nullptr;
@@ -173,7 +173,7 @@ bool GlmExpertHelper::open(int device, int n_embd, int n_ff,
         zplan_.plan_w = (float*) (z + 2 * xb + 8 * sizeof(unsigned long long));
         zero_copy_ = true;
     }
-    prof_ = std::getenv("STRATA_GLM_PROF") != nullptr;
+    prof_ = std::getenv("MAYA_GLM_PROF") != nullptr;
     for (auto& e : ev_)
         if (prof_ && !check(cudaEventCreate(&e), "helper profile event", err, device)) return false;
     return true;
@@ -181,7 +181,7 @@ bool GlmExpertHelper::open(int device, int n_embd, int n_ff,
 
 bool GlmExpertHelper::reserve(int keys, size_t requested_bytes, std::string& err) {
     if(hip_){
-        double gb=32.0;if(const char* v=std::getenv("STRATA_GLM_HIP_HELPER_GB"))gb=std::strtod(v,nullptr);
+        double gb=32.0;if(const char* v=std::getenv("MAYA_GLM_HIP_HELPER_GB"))gb=std::strtod(v,nullptr);
         if(!(gb>0&&gb<=48)){err="GLM HIP pool GB must be in (0,48]";return false;}
         capacity_=std::min(requested_bytes,(size_t)(gb*1e9));capacity_&=~size_t(255);
         slots_.assign((size_t)keys,{});owned_.assign((size_t)keys,0);char why[512]{};
@@ -547,9 +547,9 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
     }
     // The layer waits for this GPU on the CPU pool's critical path: spin instead of sleeping, whose wake-up
     // costs more than a small expert batch takes (measured: ~0.3 ms per round trip on Windows).  Only possible
-    // before the device's context exists, so first thing; STRATA_REMOTE_SPIN=0 keeps the driver's default.
+    // before the device's context exists, so first thing; MAYA_REMOTE_SPIN=0 keeps the driver's default.
 #if !defined(STRATA_USE_HIP)
-    const char* spin = std::getenv("STRATA_REMOTE_SPIN");
+    const char* spin = std::getenv("MAYA_REMOTE_SPIN");
     if (!(spin && spin[0] == '0')) cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
     cudaGetLastError();
 #endif
@@ -673,8 +673,8 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         check(cudaMalloc(&d_meta_, sizeof(RemoteMeta)), "group metadata", err, device);
     if (!allocated) { close(); return false; }
     // Zero-copy: the helper reads its input from, and writes its compact rows into, the pinned host buffers
-    // directly - two copies fewer per layer, each of which is a PCIe round trip.  STRATA_REMOTE_ZEROCOPY=0 copies.
-    const char* zc = std::getenv("STRATA_REMOTE_ZEROCOPY");
+    // directly - two copies fewer per layer, each of which is a PCIe round trip.  MAYA_REMOTE_ZEROCOPY=0 copies.
+    const char* zc = std::getenv("MAYA_REMOTE_ZEROCOPY");
     zero_copy_ = !(zc && zc[0] == '0') &&
                  cudaHostGetDevicePointer((void**) &z_x_, h_x_, 0) == cudaSuccess &&
                  cudaHostGetDevicePointer((void**) &z_out_, h_out_, 0) == cudaSuccess;

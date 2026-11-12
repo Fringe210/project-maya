@@ -28,9 +28,12 @@ struct Req {
     int prefill_staging = -1;   // -1 default, 0 serial, 1 two-bank CUDA staging, 2 validate both (prefill only)
     int kv_restore = -1;        // -1 default, 0 diagnostic bypass, 1 restore cached prefix residency
     float conf = -1.0f;     // dspark_conf=F: the drafts' confidence floor for this request (-1: the engine's)
+    int lookup = -1;        // suffix_draft=0|1: this request's prompt lookup off / on (-1: as the engine was started)
+    int trust = -1;         // lookup_trust=0|1: its trusted rounds without a draft off / on (-1: MAYA_MM3_LOOKUP_TRUST)
     std::string file;       // GENI: the pictures
     std::vector<int> ids;
     int rid = -1;           // rid=N: the request's id (--parallel: every line it causes carries it)
+    int ablate = -1;        // ablate=0|1: this request projects the --ablate direction out or not (-1: as started)
 };
 
 inline bool penalised(const Req& r) {

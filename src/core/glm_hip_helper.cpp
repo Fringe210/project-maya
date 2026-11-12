@@ -9,6 +9,10 @@
 #include <cmath>
 #include <string>
 namespace gf=strata::kernels::glmf;
+static const char* glmh_env(const char* name, const char* legacy) {
+    if (const char* value = std::getenv(name)) return value;
+    return std::getenv(legacy);
+}
 struct glmh {
  int device,dim,ff; cudaStream_t stream=nullptr;
  unsigned char* pool=nullptr; size_t capacity=0,used=0;
@@ -35,9 +39,9 @@ static bool transfer_room(glmh* h,size_t bytes,char* err,size_t cap){
 int glmh_version(){return 1;}
 int glmh_open(int device,int dim,int ff,glmh** out,char* err,size_t cap){
  if(!out||dim<=0||dim>4096||dim%32||ff<=0||ff%32)return fail(err,cap,"GLM HIP: unsupported geometry");
- auto* h=new glmh();if(const char* v=std::getenv("STRATA_GLM_HIP_GRAPH"))h->replay=std::strcmp(v,"0")!=0;
- if(const char* v=std::getenv("STRATA_GLM_HIP_ZEROCOPY"))h->zero_copy=std::strcmp(v,"0")!=0;
- if(const char* v=std::getenv("STRATA_GLM_HIP_SPIN_WAIT"))h->spin_wait=std::strcmp(v,"0")!=0;
+ auto* h=new glmh();if(const char* v=glmh_env("MAYA_GLM_HIP_GRAPH", "STRATA_GLM_HIP_GRAPH"))h->replay=std::strcmp(v,"0")!=0;
+ if(const char* v=glmh_env("MAYA_GLM_HIP_ZEROCOPY", "STRATA_GLM_HIP_ZEROCOPY"))h->zero_copy=std::strcmp(v,"0")!=0;
+ if(const char* v=glmh_env("MAYA_GLM_HIP_SPIN_WAIT", "STRATA_GLM_HIP_SPIN_WAIT"))h->spin_wait=std::strcmp(v,"0")!=0;
  h->device=device;h->dim=dim;h->ff=ff;
  if(!ck(cudaSetDevice(device),err,cap)||!ck(cudaStreamCreateWithFlags(&h->stream,cudaStreamNonBlocking),err,cap)){delete h;return 1;}
  size_t xb=(size_t)dim*4,aq=(size_t)dim/32*36,hq=(size_t)8*ff/32*36;
@@ -67,7 +71,7 @@ int glmh_upload(glmh* h,int key,const void* blob,size_t bytes,size_t stride,char
  if(!ck(cudaSetDevice(h->device),err,cap)||!transfer_room(h,bytes,err,cap))return 1;
  // Keep a CPU-owned immutable reference while checking: caller-owned staging
  // must not change while a transfer is in progress.
- const bool checking=std::getenv("STRATA_GLM_HELPER_CHECK")!=nullptr;
+ const bool checking=glmh_env("MAYA_GLM_HELPER_CHECK", "STRATA_GLM_HELPER_CHECK")!=nullptr;
  std::vector<unsigned char> reference;
  if(checking)reference.assign((const unsigned char*)blob,(const unsigned char*)blob+bytes);
  const void* source=checking?reference.data():blob;
@@ -88,7 +92,7 @@ int glmh_upload(glmh* h,int key,const void* blob,size_t bytes,size_t stride,char
    if(!ck(cudaMemcpyAsync(h->transfer_pin,h->pool+h->used,bytes,cudaMemcpyDeviceToHost,h->stream),err,cap)||
       !ck(cudaStreamSynchronize(h->stream),err,cap))return 1;
    size_t repeated=0;for(size_t i=0;i<bytes;++i)repeated+=back[i]!=reference[i];
-   if(const char* dir=std::getenv("STRATA_GLM_HIP_DIAGDIR")){
+   if(const char* dir=glmh_env("MAYA_GLM_HIP_DIAGDIR", "STRATA_GLM_HIP_DIAGDIR")){
     const auto dump=[&](const char* suffix,const void* data){
      const std::string name=std::string(dir)+"/upload-"+std::to_string(key)+suffix;
      if(FILE* f=std::fopen(name.c_str(),"wb")){std::fwrite(data,1,bytes,f);std::fclose(f);}

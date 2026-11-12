@@ -1,5 +1,6 @@
 // Actual-pack logits and recurrent snapshot parity; not a speed benchmark.
 #include "strata/core/glm_model.hpp"
+#include "strata/platform/env_alias.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -10,9 +11,9 @@
 
 static void graph_mode(bool on) {
 #ifdef _WIN32
-    _putenv_s("STRATA_GLM_KDA_GRAPH", on ? "1" : "0");
+    _putenv_s("MAYA_GLM_KDA_GRAPH", on ? "1" : "0");
 #else
-    setenv("STRATA_GLM_KDA_GRAPH", on ? "1" : "0", 1);
+    setenv("MAYA_GLM_KDA_GRAPH", on ? "1" : "0", 1);
 #endif
 }
 static void require(bool ok, const std::string& msg) {
@@ -85,7 +86,7 @@ int main(int argc, char** argv) {
                 "reset/residual graph parity differs at step " + std::to_string(t));
         ++comparisons;
     }
-    if (std::getenv("STRATA_GLM_HIP_HELPER") != nullptr) {
+    if (std::getenv("MAYA_GLM_HIP_HELPER") != nullptr) {
         const auto stats = model.fast_stats();
         require(model.helper_slots() > 0 && stats.helper_experts > 0, "HIP helper was not exercised");
         require(!stats.helper_dead && stats.helper_fallback == 0 && stats.cpu_experts == 0,
