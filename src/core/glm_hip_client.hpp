@@ -1,5 +1,5 @@
 #pragma once
-#include "strata/core/glm_hip_helper.h"
+#include "maya/core/glm_hip_helper.h"
 #include <string>
 #include <mutex>
 #include <cstdlib>
@@ -24,7 +24,7 @@ struct GlmHipHelper {
     decltype(&glmh_read_q8) read_q8 = nullptr;
     decltype(&glmh_read_bytes) read_bytes = nullptr;
     bool load(const std::string& path, std::string& err) {
-#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
         const char* bin=std::getenv("STRATA_GLM_HIP_HELPER_BIN");
         if (!bin) bin=std::getenv("MAYA_GLM_HIP_HELPER_BIN");
         std::string hipbin=bin ? bin : "C:/Program Files/AMD/ROCm/6.4/bin";

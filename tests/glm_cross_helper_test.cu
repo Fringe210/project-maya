@@ -1,7 +1,7 @@
 // Real GGUF expert parity, including the Q8 boundary between gate/up and down.
 // Usage: glm_cross_helper_test <native pack> <shared HIP DLL>
-#include "strata/core/glm_hip_helper.h"
-#include "strata/kernels/glm_fast.hpp"
+#include "maya/core/glm_hip_helper.h"
+#include "maya/kernels/glm_fast.hpp"
 #include <cuda_runtime.h>
 #define NOMINMAX
 #include <windows.h>
@@ -15,7 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
-namespace gf=strata::kernels::glmf;namespace fs=std::filesystem;
+namespace gf=maya::kernels::glmf;namespace fs=std::filesystem;
 static void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
 struct Layer{int il,gu,down;size_t bytes;uint64_t off[3];fs::path shard[3];};
 static double rel(const std::vector<float>& a,const std::vector<float>& b){double d=0,r=0;for(size_t i=0;i<a.size();++i){d+=double(a[i]-b[i])*(a[i]-b[i]);r+=double(b[i])*b[i];}return std::sqrt(d/std::max(r,1e-30));}

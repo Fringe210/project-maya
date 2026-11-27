@@ -1,6 +1,6 @@
 // Actual-pack logits and recurrent snapshot parity; not a speed benchmark.
-#include "strata/core/glm_model.hpp"
-#include "strata/platform/env_alias.hpp"
+#include "maya/core/glm_model.hpp"
+#include "maya/platform/env_alias.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -21,7 +21,7 @@ static void require(bool ok, const std::string& msg) {
 }
 int main(int argc, char** argv) {
     if (argc != 3 && argc != 4) { std::fprintf(stderr, "usage: glm_pack_graph_test PACK CAPACITY [EXPERT_PROFILE]\n"); return 2; }
-    strata::core::Glm5Model model;
+    maya::core::Glm5Model model;
     std::string err;
     graph_mode(false);
     if (argc == 4) model.set_expert_profile(argv[3]);

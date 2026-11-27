@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 
-namespace x3 = strata::mm3::exl3;
+namespace x3 = maya::mm3::exl3;
 
 namespace {
 

@@ -19,8 +19,8 @@
 #include <string>
 #include <vector>
 
-namespace x3 = strata::kernels::exl3;
-namespace gg = strata::ds4::gguf;
+namespace x3 = maya::kernels::exl3;
+namespace gg = maya::ds4::gguf;
 
 namespace {
 

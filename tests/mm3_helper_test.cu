@@ -24,8 +24,8 @@
 #include <string>
 #include <vector>
 
-namespace x3 = strata::mm3::exl3;
-namespace iq = strata::ds4::gguf::iq;
+namespace x3 = maya::mm3::exl3;
+namespace iq = maya::ds4::gguf::iq;
 namespace gg = mm3::gg;
 
 namespace {
@@ -209,7 +209,7 @@ std::vector<uint8_t> blobs(int D, int F, int n_exp, int ty, size_t& stride) {
 }
 
 int bench(bool token = false, const std::string& schedule = "auto", int picks = 1) {
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     CU(hipSetDeviceFlags(schedule == "spin" ? hipDeviceScheduleSpin :
                         schedule == "yield" ? hipDeviceScheduleYield : hipDeviceScheduleAuto));
 #endif

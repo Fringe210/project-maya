@@ -1,6 +1,6 @@
 // HIP-owned GGUF GLM experts. Only host buffers and key IDs cross this ABI.
-#include "strata/core/glm_hip_helper.h"
-#include "strata/kernels/glm_fast.hpp"
+#include "maya/core/glm_hip_helper.h"
+#include "maya/kernels/glm_fast.hpp"
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>
@@ -8,7 +8,7 @@
 #include <vector>
 #include <cmath>
 #include <string>
-namespace gf=strata::kernels::glmf;
+namespace gf=maya::kernels::glmf;
 static const char* glmh_env(const char* name, const char* legacy) {
     if (const char* value = std::getenv(name)) return value;
     return std::getenv(legacy);

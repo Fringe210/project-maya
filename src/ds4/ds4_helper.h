@@ -42,7 +42,7 @@ typedef struct ds4h_stats {
 
 // Opens the helper on HIP device `device`.  0 on success; otherwise `err` holds the message.
 DS4H_API int ds4h_open(int device, int n_embd, int n_ff, ds4h** out, char* err, size_t cap);
-// The experts' blob layout for one layer: the bytes of a strata::kernels::exl3::ExpertLayout (fmt 2, GGUF) and the
+// The experts' blob layout for one layer: the bytes of a maya::kernels::exl3::ExpertLayout (fmt 2, GGUF) and the
 // blob's stride in bytes (each layer may use its own GGUF types).
 DS4H_API int ds4h_layout(ds4h* h, int layer, const void* layout_bytes, size_t bytes, size_t stride, char* err, size_t cap);
 // Allocates `slots` expert blobs of `stride` bytes each in the helper's VRAM (one arena).

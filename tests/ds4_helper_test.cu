@@ -5,7 +5,7 @@
 // ds4_shared_helper_test [--legacy]
 #include "../src/ds4/ds4_helper.h"
 
-#include "strata/kernels/exl3.hpp"
+#include "maya/kernels/exl3.hpp"
 #include "../src/ds4/ds4_gguf.cuh"
 #include "../src/ds4/ds4_iq.cuh"
 
@@ -24,9 +24,9 @@
 #include <string>
 #include <vector>
 
-namespace x3 = strata::kernels::exl3;
-namespace iq = strata::ds4::gguf::iq;
-namespace gg = strata::ds4::gguf;
+namespace x3 = maya::kernels::exl3;
+namespace iq = maya::ds4::gguf::iq;
+namespace gg = maya::ds4::gguf;
 
 namespace {
 

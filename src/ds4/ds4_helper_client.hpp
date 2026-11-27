@@ -26,7 +26,7 @@ struct Ds4HipHelper {
     decltype(&ds4h_wait) wait = nullptr;
     decltype(&ds4h_close) close = nullptr;
     bool load(const std::string& path, std::string& err) {
-#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
         const char* bin=std::getenv("DS4_HIP_HELPER_BIN");
         if (!bin) bin=std::getenv("STRATA_DS4_HIP_HELPER_BIN");
         std::string hipbin=bin ? bin : "C:/Program Files/AMD/ROCm/6.4/bin";

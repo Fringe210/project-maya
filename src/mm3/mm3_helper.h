@@ -42,7 +42,7 @@ typedef struct mm3h_stats {
 
 // Opens the helper on HIP device `device`.  0 on success; otherwise `err` holds the message.
 MM3H_API int mm3h_open(int device, int n_embd, int n_ff, mm3h** out, char* err, size_t cap);
-// The experts' blob layout for one layer: the bytes of a strata::mm3::exl3::ExpertLayout (fmt 4, GGUF) and the
+// The experts' blob layout for one layer: the bytes of a maya::mm3::exl3::ExpertLayout (fmt 4, GGUF) and the
 // blob's stride in bytes (the layer's experts may be of different types: MiniMax's pack mixes four).
 MM3H_API int mm3h_layout(mm3h* h, int layer, const void* layout_bytes, size_t bytes, size_t stride, char* err, size_t cap);
 // Allocates `slots` expert blobs of `stride` bytes each in the helper's VRAM (one arena).
