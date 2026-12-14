@@ -86,3 +86,4 @@ build-vision.bat
 /maya-nightly-*.log
 /maya-nightly-*.tokens.json
 /data/golden/
+bench/qwen4moe/

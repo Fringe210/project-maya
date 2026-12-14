@@ -8,6 +8,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -50,7 +51,16 @@ public:
     }
     int size() const { return (int) th_.size() + 1; }
 
+    /// One batch at a time: the pool has one batch's state (fn_, n_, done_), so a second thread's run() waits for the
+    /// first's to end (#1421: two threads in run() at once mixed their batches - a worker called the other caller's fn,
+    /// a caller returned while its own jobs still ran).  Uncontended, the lock is all it costs.
     void run(int n, const std::function<void(int)>& fn) {
+        std::unique_lock<std::mutex> lk(call_mu_, std::try_to_lock);
+        if (!lk.owns_lock()) {
+            if (!shared_said_.exchange(true))
+                std::fprintf(stderr, "ds4: two threads ran one CPU worker pool at once: the second waits for the first\n");
+            lk.lock();
+        }
         start(n, fn);
         help();
         wait();
@@ -101,11 +111,13 @@ private:
         for (;;) {
             const auto t0 = std::chrono::steady_clock::now();
             uint64_t g;
-            for (;;) {
+            unsigned spin = 0;   // (the clock read every 256 spins only: the loop itself is a few ns, the vDSO
+            for (;;) {           //  clock_gettime it made each iteration was a third of the lane's samples)
                 g = gen_.load(std::memory_order_acquire);
                 if (g != seen || quit_.load(std::memory_order_relaxed)) break;
                 cpu_relax();
-                if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_)) {
+                if ((++spin & 0xffu) == 0 &&
+                    std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_)) {
                     std::unique_lock<std::mutex> lk(mu_);
                     sleeping_.fetch_add(1);
                     cv_.wait(lk, [&] { return gen_.load() != seen || quit_.load(); });
@@ -130,6 +142,8 @@ private:
     std::atomic<bool> quit_{false};
     std::mutex mu_;
     std::condition_variable cv_;
+    std::mutex call_mu_;                     // run()'s callers, one at a time
+    std::atomic<bool> shared_said_{false};   // (its log line once)
 };
 
 /// (DS4_FLOW_DOWN_PART) rows [0, rows) of a matrix `pitch` bytes a row: each row's bytes [off, off + len) moved to the
