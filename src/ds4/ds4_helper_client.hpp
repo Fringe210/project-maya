@@ -25,6 +25,13 @@ struct Ds4HipHelper {
     decltype(&ds4h_submit) submit = nullptr;
     decltype(&ds4h_wait) wait = nullptr;
     decltype(&ds4h_close) close = nullptr;
+    // the ring mode (ds4_helper.h): optional - an older DLL has none of it and runs a round a layer
+    decltype(&ds4h_ring_open) ring_open = nullptr;
+    decltype(&ds4h_ring_request) ring_request = nullptr;
+    decltype(&ds4h_ring_publish) ring_publish = nullptr;
+    decltype(&ds4h_ring_enqueue) ring_enqueue = nullptr;
+    decltype(&ds4h_ring_abort) ring_abort = nullptr;
+    bool ring() const { return ring_open && ring_request && ring_publish && ring_enqueue && ring_abort; }
     bool load(const std::string& path, std::string& err) {
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
         const char* bin=std::getenv("DS4_HIP_HELPER_BIN");
@@ -46,6 +53,11 @@ struct Ds4HipHelper {
         wait=(decltype(wait))GetProcAddress(mod,"ds4h_wait");
         close=(decltype(close))GetProcAddress(mod,"ds4h_close");
         if (!open || !layout || !reserve || !upload || !submit || !wait || !close) { err="DS4 HIP helper ABI incomplete"; return false; }
+        ring_open=(decltype(ring_open))GetProcAddress(mod,"ds4h_ring_open");
+        ring_request=(decltype(ring_request))GetProcAddress(mod,"ds4h_ring_request");
+        ring_publish=(decltype(ring_publish))GetProcAddress(mod,"ds4h_ring_publish");
+        ring_enqueue=(decltype(ring_enqueue))GetProcAddress(mod,"ds4h_ring_enqueue");
+        ring_abort=(decltype(ring_abort))GetProcAddress(mod,"ds4h_ring_abort");
         return true;
 #else
         err="cross-vendor DS4 helper requires Windows CUDA primary"; return false;

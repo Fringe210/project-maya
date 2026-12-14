@@ -7,9 +7,12 @@
 #include "ds4_helper.h"
 
 #include "ds4_gguf.cuh"
+#include "ds4_helper_ring.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <limits>
 #include <new>
@@ -21,6 +24,7 @@
 
 namespace x3 = maya::kernels::exl3;
 namespace gg = maya::ds4::gguf;
+namespace hr = maya::ds4::helper_ring;
 
 namespace {
 
@@ -72,6 +76,20 @@ struct ds4h {
     int* d_ng = nullptr;
     ds4h_stats st{};
     std::chrono::steady_clock::time_point t0;   // (a submit's start: wait's round time)
+    // the slots on the device, for the ring's take kernel: each one's blob (0: not uploaded) and its upload's layer
+    unsigned long long* d_slot_addr = nullptr;
+    int* d_slot_layer = nullptr;
+    // ring mode (ds4h_ring_open): the answer block and the request ring, fine-grained host memory, and their device
+    // addresses; the take kernel's verdict for the layer it serves (live, status) on the device
+    int ring_slots = 0, ring_tok = 0;
+    size_t ring_res_off = 0, ring_stride = 0;
+    uint8_t* ring_ans = nullptr;
+    uint8_t* ring_ans_d = nullptr;
+    uint8_t* ring_req = nullptr;
+    uint8_t* ring_req_d = nullptr;
+    int* d_state = nullptr;
+    unsigned long long ring_wait = 0;   // the take's wait limit, wall_clock64 ticks
+    cudaEvent_t ring_ev = nullptr;      // (MAYA_DS4_HIP_RING_FLUSH=2's)
 };
 
 static size_t meta_bytes() {
@@ -118,6 +136,14 @@ static bool ensure_tok(ds4h* h, int t, char* err, size_t cap) {
     }
     h->cap_tok = t;
     return true;
+}
+
+// (the arena reserved: the device's slot tables, every slot not uploaded yet)
+static bool slot_tables(ds4h* h, int slots, char* err, size_t cap) {
+    return ck(cudaMalloc((void**) &h->d_slot_addr, (size_t) slots * 8), "helper: slot table", err, cap) &&
+           ck(cudaMemset(h->d_slot_addr, 0, (size_t) slots * 8), "helper: slot table", err, cap) &&
+           ck(cudaMalloc((void**) &h->d_slot_layer, (size_t) slots * 4), "helper: slot layers", err, cap) &&
+           ck(cudaMemset(h->d_slot_layer, 0xff, (size_t) slots * 4), "helper: slot layers", err, cap);
 }
 
 static bool ensure_stage(ds4h* h, int layer, char* err, size_t cap) {
@@ -195,7 +221,8 @@ int ds4h_reserve(ds4h* h, int slots, size_t stride, char* err, size_t cap) {
     } catch (const std::bad_alloc&) { return fail(err, cap, "helper: slot table allocation failed"); }
     for (int i = 0; i < slots; ++i) h->offset[(size_t) i] = (size_t) i * stride;
     if (!ck(cudaSetDevice(h->dev), "helper: cudaSetDevice", err, cap) ||
-        !ck(cudaMalloc((void**) &h->arena, (size_t) slots * stride), "helper: expert arena", err, cap))
+        !ck(cudaMalloc((void**) &h->arena, (size_t) slots * stride), "helper: expert arena", err, cap) ||
+        !slot_tables(h, slots, err, cap))
         return 1;
     h->arena_bytes = (size_t) slots * stride;
     h->slots = slots;
@@ -231,7 +258,8 @@ int ds4h_reserve_packed(ds4h* h, int slots, const ds4h_slot* desc, char* err, si
         off += ((size_t) desc[i].bytes + 255) & ~(size_t) 255;
     }
     if (!ck(cudaSetDevice(h->dev), "helper: cudaSetDevice", err, cap) ||
-        !ck(cudaMalloc((void**) &h->arena, total), "helper: compact arena", err, cap)) return 1;
+        !ck(cudaMalloc((void**) &h->arena, total), "helper: compact arena", err, cap) ||
+        !slot_tables(h, slots, err, cap)) return 1;
     h->slots = slots; h->arena_bytes = total; h->packed = true;
     return 0;
 }
@@ -268,6 +296,11 @@ int ds4h_upload(ds4h* h, int slot, int layer, const void* blob, size_t bytes, ch
                 "helper: upload readback", err, cap) || std::memcmp(h->verify.data(), blob, bytes))
             return fail(err, cap, "helper: uploaded expert byte mismatch");
     }
+    // (the ring's take maps a request's slots through these: the blob, and the layer it was uploaded for)
+    const unsigned long long addr = (unsigned long long) (h->arena + h->offset[(size_t) slot]);
+    if (!ck(cudaMemcpy(h->d_slot_addr + slot, &addr, 8, cudaMemcpyHostToDevice), "helper: slot table", err, cap) ||
+        !ck(cudaMemcpy(h->d_slot_layer + slot, &layer, 4, cudaMemcpyHostToDevice), "helper: slot layers", err, cap))
+        return 1;
     h->payload_bytes -= h->uploaded[(size_t) slot];
     h->uploaded[(size_t) slot] = bytes;
     h->payload_bytes += bytes;
@@ -466,10 +499,24 @@ void ds4h_get_stats(ds4h* h, ds4h_stats* out) {
     if (h && out) *out = h->st;
 }
 
+void ds4h_ring_abort(ds4h* h) {
+    if (!h || !h->ring_ans) return;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    *(volatile unsigned*) ((unsigned*) h->ring_ans + 4 * (size_t) h->ring_slots) = 1u;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
 void ds4h_close(ds4h* h) {
     if (!h) return;
     cudaSetDevice(h->dev);
+    ds4h_ring_abort(h);   // (queued waits end at once: the sync below does not wait out their limits)
     if (h->s) cudaStreamSynchronize(h->s);
+    if (h->ring_ans) hipHostFree(h->ring_ans);
+    if (h->ring_req) hipHostFree(h->ring_req);
+    if (h->d_state) cudaFree(h->d_state);
+    if (h->ring_ev) cudaEventDestroy(h->ring_ev);
+    if (h->d_slot_addr) cudaFree(h->d_slot_addr);
+    if (h->d_slot_layer) cudaFree(h->d_slot_layer);
     free_scratch(h);
     for (auto* p : h->pin_x)
         if (p) cudaFreeHost(p);
@@ -480,6 +527,178 @@ void ds4h_close(ds4h* h) {
     if (h->arena) cudaFree(h->arena);
     if (h->s) cudaStreamDestroy(h->s);
     delete h;
+}
+
+// ---- ring mode (ds4_helper.h) ----
+int ds4h_ring_open(ds4h* h, int slots, int max_tok, size_t res_off, void** answers, size_t* bytes, char* err,
+                   size_t cap) {
+    if (!h || slots < 1 || max_tok < 1 || max_tok > kMaxTok || !answers || !bytes)
+        return fail(err, cap, "helper ring: bad shape");
+    if (h->ring_ans) return fail(err, cap, "helper ring: already open");
+    if (res_off < (size_t) (4 * slots + 1) * 4 || res_off % 256 != 0)
+        return fail(err, cap, "helper ring: the answers' rows overlap its flags");
+    if (h->n_embd % 4 != 0) return fail(err, cap, "helper ring: n_embd not a multiple of 4");
+    if (!ck(cudaSetDevice(h->dev), "helper ring: cudaSetDevice", err, cap)) return 1;
+    const size_t ab = res_off + (size_t) slots * (size_t) max_tok * (size_t) h->n_embd * 4;
+    const size_t rs = hr::req_stride(max_tok, h->n_embd);
+    // (fine-grained: the device's waits and the host's spins read the words themselves, never a cached copy)
+    const unsigned flags = hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable;
+    void *ans = nullptr, *req = nullptr, *ans_d = nullptr, *req_d = nullptr;
+    int khz = 0;
+    if (!ck(hipHostMalloc(&ans, ab, flags), "helper ring: answer block", err, cap)) return 1;
+    if (!ck(hipHostMalloc(&req, rs * (size_t) slots, flags), "helper ring: request ring", err, cap) ||
+        !ck(hipHostGetDevicePointer(&ans_d, ans, 0), "helper ring: answer block's device address", err, cap) ||
+        !ck(hipHostGetDevicePointer(&req_d, req, 0), "helper ring: request ring's device address", err, cap) ||
+        !ck(cudaMalloc((void**) &h->d_state, 8), "helper ring: state", err, cap) ||
+        !ck(cudaMemset(h->d_state, 0, 8), "helper ring: state", err, cap)) {
+        if (req) hipHostFree(req);
+        hipHostFree(ans);
+        if (h->d_state) cudaFree(h->d_state);
+        h->d_state = nullptr;
+        return 1;
+    }
+    std::memset(ans, 0, ab);
+    std::memset(req, 0, rs * (size_t) slots);
+    if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, h->dev) != hipSuccess || khz <= 0) khz = 100000;
+    // MAYA_DS4_HIP_RING_WAIT_MS: a queued layer's wait for its request at most (1500; Windows resets a GPU whose
+    // kernel runs past 2 s) - past it the answer is status 2 and the caller's CPU lane takes the picks
+    int wait_ms = 1500;
+    const char* v = std::getenv("MAYA_DS4_HIP_RING_WAIT_MS");
+    if (!v) v = std::getenv("DS4_HIP_RING_WAIT_MS");
+    if (v && std::atoi(v) > 0) wait_ms = std::min(1800, std::max(10, std::atoi(v)));
+    h->ring_wait = (unsigned long long) wait_ms * (unsigned long long) khz;
+    h->ring_slots = slots;
+    h->ring_tok = max_tok;
+    h->ring_res_off = res_off;
+    h->ring_stride = rs;
+    h->ring_ans = (uint8_t*) ans;
+    h->ring_ans_d = (uint8_t*) ans_d;
+    h->ring_req = (uint8_t*) req;
+    h->ring_req_d = (uint8_t*) req_d;
+    *answers = ans;
+    *bytes = ab;
+    return 0;
+}
+
+int ds4h_ring_request(ds4h* h, int slot, ds4h_ring_view* out) {
+    if (!h || !h->ring_req || !out || slot < 0 || slot >= h->ring_slots) return 1;
+    auto* hd = (hr::ReqHead*) (h->ring_req + (size_t) slot * h->ring_stride);
+    out->x = (float*) ((uint8_t*) hd + hr::kXOff);
+    out->slot = hd->slot;
+    out->w = hd->w;
+    return 0;
+}
+
+void ds4h_ring_publish(ds4h* h, int slot, unsigned seq, int n_tok, int k, int skip) {
+    if (!h || !h->ring_req || slot < 0 || slot >= h->ring_slots) return;
+    auto* hd = (hr::ReqHead*) (h->ring_req + (size_t) slot * h->ring_stride);
+    hd->n_tok = n_tok;
+    hd->k = k;
+    hd->skip = skip;
+    std::atomic_thread_fence(std::memory_order_seq_cst);   // (the rows and the header before the sequence)
+    *(volatile unsigned*) &hd->seq = seq;
+}
+
+int ds4h_ring_enqueue(ds4h* h, int layer, int slot, unsigned seq, int n_tok, int k, float limit, char* err, size_t cap) {
+    if (!h || !h->ring_ans) return fail(err, cap, "helper ring: not open");
+    if (!h->arena) return fail(err, cap, "helper ring: enqueue before reserve");
+    if (h->pending) return fail(err, cap, "helper ring: wait for the pending round first");
+    if (slot < 0 || slot >= h->ring_slots || n_tok < 1 || n_tok > h->ring_tok || k < 1 || k > 8)
+        return fail(err, cap, "helper ring: bad request shape");
+    if (layer < 0 || layer >= (int) h->have_lay.size() || !h->have_lay[(size_t) layer])
+        return fail(err, cap, "helper ring: a layer with no layout");
+    if (!ck(cudaSetDevice(h->dev), "helper ring: cudaSetDevice", err, cap)) return 1;
+    if (!ensure_tok(h, kMaxTok, err, cap)) return 1;
+    const int errors = gg::launch_errors();
+    unsigned* fl = (unsigned*) h->ring_ans_d;
+    hr::TakeArgs ta;
+    ta.req = h->ring_req_d + (size_t) slot * h->ring_stride;
+    ta.seq = seq;
+    ta.T = n_tok;
+    ta.K = k;
+    ta.layer = layer;
+    ta.n_embd = h->n_embd;
+    ta.n_slots = h->slots;
+    ta.window = n_tok > 1;
+    ta.slot_addr = h->d_slot_addr;
+    ta.slot_layer = h->d_slot_layer;
+    ta.abort = fl + 4 * (size_t) h->ring_slots;
+    ta.timeout = h->ring_wait;
+    ta.pp = h->d_pp;
+    ta.pw = h->d_pw;
+    ta.gp = h->d_gp;
+    ta.gs = h->d_gs;
+    ta.ge = h->d_ge;
+    ta.ng = h->d_ng;
+    ta.x = h->d_x;
+    ta.state = h->d_state;
+    if (!hr::take(ta, h->s)) return fail(err, cap, "helper ring: take launch failed");
+    if (n_tok == 1) {   // (ds4h_submit's one-token path on the take's plan)
+        x3::MoeArgs a{};
+        a.plan_ptr = h->d_pp;
+        a.plan_w = h->d_pw;
+        a.lay = h->lay[(size_t) layer];
+        a.k = k;
+        a.n_embd = h->n_embd;
+        a.n_ff = h->n_ff;
+        a.limit = limit;
+        gg::moe_gate_up(a, h->d_x, h->d_h, h->s);
+        gg::moe_down(a, h->d_h, nullptr, h->d_out, h->s);
+    } else {   // (its window path on the take's groups)
+        x3::WinArgs a;
+        a.grp_ptr = h->d_gp;
+        a.grp_start = h->d_gs;
+        a.grp_ent = h->d_ge;
+        a.n_groups = h->d_ng;
+        a.plan_ptr = h->d_pp;
+        a.plan_w = h->d_pw;
+        a.x = h->d_x;
+        a.x_stride = (size_t) h->n_embd;
+        a.h = h->d_h;
+        a.part = h->d_part;
+        a.out = h->d_out;
+        a.out_stride = (size_t) h->n_embd;
+        a.lay = h->lay[(size_t) layer];
+        a.T = n_tok;
+        a.k = k;
+        a.n_embd = h->n_embd;
+        a.n_ff = h->n_ff;
+        a.limit = limit;
+        if (!gg::win_experts(a, h->s)) return fail(err, cap, "helper ring: win_experts failed");
+    }
+    if (gg::launch_errors() != errors) return fail(err, cap, "helper ring: expert kernels failed");
+    hr::AnswerArgs aa;
+    aa.out = h->d_out;
+    aa.res = (float*) (h->ring_ans_d + h->ring_res_off) + (size_t) slot * h->ring_tok * h->n_embd;
+    aa.done = fl + (size_t) h->ring_slots + slot;
+    aa.status = fl + 3 * (size_t) h->ring_slots + slot;
+    aa.state = h->d_state;
+    aa.seq = seq;
+    aa.T = n_tok;
+    aa.n_embd = h->n_embd;
+    if (!hr::answer(aa, h->s)) return fail(err, cap, "helper ring: answer launch failed");
+    // Windows' HIP (PAL) batches launches until something waits on the stream: the queued take would not start before
+    // its request, and the request never comes - a query hands the batch to the device without waiting for it.
+    // MAYA_DS4_HIP_RING_FLUSH: 1 (default) the stream's query, 2 an event recorded and queried, 0 none (a test's)
+    static const int flush = [] {
+        const char* v = std::getenv("MAYA_DS4_HIP_RING_FLUSH");
+        if (!v) v = std::getenv("DS4_HIP_RING_FLUSH");
+        return v ? std::atoi(v) : 1;
+    }();
+    if (flush == 1) (void) cudaStreamQuery(h->s);
+    else if (flush == 2) {
+        if (!h->ring_ev && cudaEventCreateWithFlags(&h->ring_ev, cudaEventDisableTiming) != cudaSuccess) h->ring_ev = nullptr;
+        if (h->ring_ev && cudaEventRecord(h->ring_ev, h->s) == cudaSuccess) (void) cudaEventQuery(h->ring_ev);
+    }
+    ++h->st.rounds;
+    return 0;
+}
+
+int ds4h_ring_flush(ds4h* h) {
+    if (!h) return 1;
+    if (cudaSetDevice(h->dev) != cudaSuccess) return 1;
+    const cudaError_t e = cudaStreamQuery(h->s);
+    return e == cudaSuccess || e == cudaErrorNotReady ? 0 : 1;
 }
 
 extern "C" int ds4h_version(void) { return 1; }

@@ -1747,6 +1747,14 @@ struct Model::Impl {
     bool hip_packed = false;
     uint64_t hip_selection_hash = 0;
     std::unique_ptr<Ds4HipHelper> hip;
+    // (MAYA_DS4_HIP_RING, on unless 0, with a DLL that has the ds4h_ring_* exports) helper_flags and helper_res are then
+    // the DLL's answer block: the helper's thread queues each window's layers on the HIP stream ahead of their requests
+    // (hip_ring_loop) - each waits on the device for its own - and then only copies each request into the ring as the
+    // devices publish it; the device writes the sums, the status (helper_flags[3 * kRing + slot]) and the answer's seq.
+    // No submit and no sync a layer: on Windows those cost 0.4-1 ms a layer whatever the work
+    bool hip_ring = false;
+    int hip_ring_ahead = 48;      // (MAYA_DS4_HIP_RING_AHEAD: layers queued on the device before their requests)
+    int64_t hip_ring_late = 0;    // (the service thread's: answers whose device wait ran out - those picks on the CPU lane)
     bool helper_shared = false;   // opt-in: helper GPU also owns DSpark blocks, never target layers
     size_t helper_cap = 0, helper_used = 0;
     size_t helper_prof = 0;                       // (of helper_used: profiled experts; the rest recent slots or reserved slack)
@@ -16057,6 +16065,21 @@ struct Model::Impl {
             if (!hip->load(dll.string(),err)) return false;
             char why[512]{};
             if (hip->open(hip_device,g.dim,g.ff,&hip->h,why,sizeof why)) { err=why; return false; }
+            const char* ring_env=ds4_env("DS4_HIP_RING");
+            if (hip->ring() && (ring_env==nullptr || std::atoi(ring_env)!=0)) {
+                void* rm=nullptr; size_t rb=0;
+                if (hip->ring_open(hip->h,kRing,kWin,4096,&rm,&rb,why,sizeof why)==0 && rm!=nullptr &&
+                    rb>=4096+(size_t)kRing*kWin*g.dim*4) {
+                    // (the DLL's memory, zeroed, freed by its close: not in host_allocs)
+                    helper_flags=(unsigned*)rm; helper_res=(float*)((uint8_t*)rm+4096);
+                    hip_ring=true;
+                    if (const char* a=ds4_env("DS4_HIP_RING_AHEAD")) hip_ring_ahead=std::max(1,std::min(2*kRing,std::atoi(a)));
+                    std::fprintf(stderr,"ds4: HIP helper: ring mode - a window's layers queued on the device ahead of "
+                                        "their requests (%d at most)\n",hip_ring_ahead);
+                    return true;
+                }
+                std::fprintf(stderr,"ds4: HIP helper: ring mode not opened (%s) - a submit and a wait a layer\n",why);
+            }
             void* m=nullptr;
             if (cudaHostAlloc(&m,4096+(size_t)kRing*kWin*g.dim*4,cudaHostAllocPortable)!=cudaSuccess) { err="HIP helper host flags allocation"; return false; }
             host_allocs.push_back(m); std::memset(m,0,4096);
@@ -16205,7 +16228,62 @@ struct Model::Impl {
         if(!ok) std::fprintf(stderr,"ds4: HIP upload: %s\n",why);
         return ok;
     }
+    // (the helper's thread, the HIP ring) layer l's work for request seq queued on the HIP stream: it waits on the
+    // device for its request (hip_ring_serve).  A failure: helper_dead, whatever is queued ended at once
+    bool hip_ring_queue(const Layer& l,int slot,unsigned seq,int T) {
+        char why[512]{};
+        if(hip->ring_enqueue(hip->h,l.il,slot,seq,T,l.k_exp,g.lim,why,sizeof why)==0) return true;
+        if(!helper_dead.exchange(true)) std::fprintf(stderr,"ds4: HIP helper ring: %s; CPU fallback\n",why);
+        st.helper_dead=1;
+        hip->ring_abort(hip->h);
+        return false;
+    }
+    // (the helper's thread, the HIP ring) request seq, once a device publishes it, into the ring: the helper's slots of
+    // its picks and their weights, the rows (when it has picks there), then its seq - the work queued for it starts -
+    // then took (the request slot is free again: the service thread of a request with none of its picks waits for no
+    // more).  `idle` runs now and then while it waits (hip_ring_loop: the next layers queued meanwhile)
+    template <class F>
+    bool hip_ring_serve(const Layer& l,int slot,unsigned seq,int T,F&& idle) {
+        const double start=now_ms();
+        Req& r=reqs[slot];
+        for(unsigned n=0;*(volatile unsigned*)&r.seq!=seq;++n) {
+            if((n&255)==0) {
+                if(quit.load() || helper_dead.load() || now_ms()-start>kHelperWaitMs) { helper_dead=true; st.helper_dead=1; return false; }
+                idle();
+            }
+            cpu_relax();
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        ds4h_ring_view v{};
+        if(hip->ring_request(hip->h,slot,&v)!=0) {
+            if(!helper_dead.exchange(true)) std::fprintf(stderr,"ds4: HIP helper ring: no request slot %d; CPU fallback\n",slot);
+            st.helper_dead=1;
+            return false;
+        }
+        bool any=false;
+        for(int t=0;t<T;++t)
+            for(int i=0;i<kPicks;++i) {
+                int32_t s=-1; float w=0.0f;
+                if(i<l.k_exp) {
+                    const int e=r.ids[t][i];
+                    if(e>=0 && e<l.n_exp && helper_owned(l,e)) { s=l.hip_slot[(size_t)e]; any=true; }
+                    w=r.w[t][i];
+                }
+                v.slot[t*kPicks+i]=s; v.w[t*kPicks+i]=w;
+            }
+        if(any)
+            for(int t=0;t<T;++t) std::memcpy(v.x+(size_t)t*g.dim,r.x[t],(size_t)g.dim*4);
+        hip->ring_publish(hip->h,slot,seq,T,l.k_exp,any?0:1);
+        // (took only after the request is copied: a reused ring slot cannot race the copy)
+        std::atomic_thread_fence(std::memory_order_release);
+        *(volatile unsigned*)(helper_flags+slot)=seq;
+        return true;
+    }
     void hip_enqueue(const Layer& l,int slot,unsigned seq,int T,bool tokens) {
+        if(hip_ring && !tokens) {   // (the load check's grouped run: queued, then served - its request is in already)
+            if(hip_ring_queue(l,slot,seq,T)) hip_ring_serve(l,slot,seq,T,[]{});
+            return;
+        }
         const double start=now_ms();
         Req& r=reqs[slot];
         while(*(volatile unsigned*)&r.seq!=seq) {
@@ -16681,7 +16759,68 @@ struct Model::Impl {
         }
         hq_cv.notify_one();
     }
+    // (the helper's thread, the HIP ring) hq's requests queued on the HIP stream as they come, up to hip_ring_ahead ahead
+    // of the requests served, then served in seq order - the next ones queued while it waits for a request.  The helper
+    // dead (or the end): what the device still waits for ends at once (ds4h_ring_abort), the jobs are dropped
+    void hip_ring_loop() {
+        std::deque<HelperJob> todo, queued;   // (from hq, not on the device yet; on the device, not served yet)
+        bool aborted = false;
+        auto drop = [&] {
+            if (!aborted) hip->ring_abort(hip->h);
+            aborted = true;
+            todo.clear();
+            queued.clear();
+        };
+        auto take = [&](bool block) {   // hq's jobs into todo
+            std::unique_lock<std::mutex> lk(hq_mu, std::defer_lock);
+            if (block) {
+                lk.lock();
+                hq_cv.wait(lk, [&] { return hq_quit || !hq.empty(); });
+            } else if (!lk.try_lock())
+                return;
+            while (!hq.empty()) {
+                todo.push_back(hq.front());
+                hq.pop_front();
+            }
+        };
+        auto feed = [&] {   // todo onto the device
+            while (!todo.empty() && (int) queued.size() < hip_ring_ahead && !aborted) {
+                const HelperJob j = todo.front();
+                todo.pop_front();
+                if (j.tables) continue;   // (the CUDA helper's recent slots: none on a HIP helper)
+                if (!hip_ring_queue(L[(size_t) j.il], (int) (j.seq % kRing), j.seq, j.T)) {
+                    drop();
+                    return;
+                }
+                queued.push_back(j);
+            }
+        };
+        for (;;) {
+            if (todo.empty() && queued.empty()) {
+                take(true);
+                if (todo.empty()) return;   // (the end: after what was asked)
+            } else
+                take(false);
+            if (helper_dead.load(std::memory_order_relaxed)) {
+                drop();
+                continue;
+            }
+            feed();
+            if (queued.empty()) continue;
+            const HelperJob j = queued.front();
+            queued.pop_front();
+            if (!hip_ring_serve(L[(size_t) j.il], (int) (j.seq % kRing), j.seq, j.T, [&] {
+                    take(false);
+                    feed();
+                }))
+                drop();
+        }
+    }
     void helper_loop() {
+        if (hip_ring) {
+            hip_ring_loop();
+            return;
+        }
         for (;;) {
             HelperJob j;
             {
@@ -16805,9 +16944,30 @@ struct Model::Impl {
         }
         std::atomic_thread_fence(std::memory_order_acquire);
         st.helper_ms += now_ms() - t0;
-        if (!ok && !helper_dead.exchange(true))
-            std::fprintf(stderr, "ds4: helper CUDA%d: no answer to request %u in %.0f ms - the CPU lane takes its picks "
-                                 "from now on\n", helper_id, seq, now_ms() - t0);
+        // (the HIP ring: the device's answer carries a status - 2, its wait for the request ran out: this request's picks
+        //  on the CPU lane, the work queued after it goes on; 1, a request it refused: the helper is done)
+        bool late = false;
+        unsigned refused = 0;
+        if (ok && hip_ring && !hp.empty()) {
+            const unsigned stt = *(volatile unsigned*) (helper_flags + 3 * kRing + slot);
+            if (stt == 2u) {
+                late = true;
+                if (++hip_ring_late <= 4 || hip_ring_late % 100 == 0)
+                    std::fprintf(stderr, "ds4: HIP helper ring: request %u came after the device's wait (%lld so far) - "
+                                         "its picks on the CPU lane\n", seq, (long long) hip_ring_late);
+            } else if (stt != 0u) {
+                ok = false;
+                refused = stt;
+            }
+        }
+        if (!ok && !helper_dead.exchange(true)) {
+            if (refused != 0u)
+                std::fprintf(stderr, "ds4: HIP helper ring: request %u refused (status %u) - the CPU lane takes its picks "
+                                     "from now on\n", seq, refused);
+            else
+                std::fprintf(stderr, "ds4: helper CUDA%d: no answer to request %u in %.0f ms - the CPU lane takes its "
+                                     "picks from now on\n", helper_id, seq, now_ms() - t0);
+        }
         if (!ok) st.helper_dead = 1;
         if (hp.empty()) {
             if (!ok && rh_lead) rh_fallback_flag(rp, slot, seq, T);
@@ -16816,8 +16976,8 @@ struct Model::Impl {
         const size_t D = (size_t) g.dim;
         unsigned tmask = 0;
         for (const auto& pk_ : hp) tmask |= 1u << (pk_.second / kPicks);
-        if (ok && rh_cmp != 0) helper_cmp(l, r, seq, T, hp, ents, tmask);
-        if (ok && rh_cmp != 2) {
+        if (ok && !late && rh_cmp != 0) helper_cmp(l, r, seq, T, hp, ents, tmask);
+        if (ok && !late && rh_cmp != 2) {
             for (int t = 0; t < T; ++t) {
                 if (!((tmask >> t) & 1u)) continue;
                 const float* y = helper_res + ((size_t) slot * kWin + (size_t) t) * D;
@@ -17070,7 +17230,8 @@ struct Model::Impl {
                        !helper_dead.load())
                     std::this_thread::sleep_for(std::chrono::microseconds(50));
                 const bool got = *(volatile unsigned*) &helper_flags[kRing + slot] == sq &&
-                                 *(volatile unsigned*) &helper_flags[slot] == sq;
+                                 *(volatile unsigned*) &helper_flags[slot] == sq &&
+                                 (!hip_ring || tokens || *(volatile unsigned*) &helper_flags[3 * kRing + slot] == 0u);
                 std::atomic_thread_fence(std::memory_order_acquire);
                 return got;
             };
@@ -17160,7 +17321,10 @@ struct Model::Impl {
                          (long long) win_same, (long long) T * E);
             // the slot as decode expects it, once the stream is done with it (unanswered: told to quit first, waited
             // for kHelperIdleMs; still busy - its take may still read the slot - the slot is left alone)
-            if (!answered) *(volatile unsigned*) (helper_flags + 2 * kRing) = 1u;
+            if (!answered) {
+                *(volatile unsigned*) (helper_flags + 2 * kRing) = 1u;
+                if (hip_ring) hip->ring_abort(hip->h);   // (the HIP ring's queued waits end: the helper is done)
+            }
             if (helper_idle()) {
                 std::memset((void*) &r, 0, sizeof r);
                 helper_flags[slot] = helper_flags[kRing + slot] = 0u;
@@ -17198,7 +17362,11 @@ struct Model::Impl {
     // (after the service thread) its stream's work done before its memory goes - a take still waiting on a request no
     // device publishes ends on the quit flag; one that still does not finish: the memory kept, the process ends with it
     void helper_close() {
-        if (hip_helper) { hip.reset(); return; } // worker joined by destructor before releasing DLL
+        if (hip_helper) {   // worker joined by destructor before releasing DLL
+            hip.reset();
+            if (hip_ring) helper_flags = nullptr, helper_res = nullptr;   // (the ring's: freed by the DLL's close)
+            return;
+        }
         if (helper_st == nullptr) return;   // (helper_open's own failure: what it made, its flags maybe not)
         if (helper_flags != nullptr) *(volatile unsigned*) (helper_flags + 2 * kRing) = 1u;
         if (!helper_idle()) {
@@ -17263,6 +17431,14 @@ struct Model::Impl {
             ds4_env("DS4_SERVICE_NAP_US"), 100, maya::platform::kIdleNapUsMin, maya::platform::kIdleNapUsMax);
         static const int kSleepMs = maya::platform::idle_sleep_setting(
             ds4_env("DS4_SERVICE_SLEEP_MS"), 2, maya::platform::kIdleSleepMsMin, maya::platform::kIdleSleepMsMax);
+        static const bool kYield = [] {
+            const char* v = ds4_env("DS4_SERVICE_YIELD");
+#if defined(_WIN32)
+            return v == nullptr || std::atoi(v) != 0;
+#else
+            return v != nullptr && std::atoi(v) != 0;
+#endif
+        }();
         maya::platform::IdleGate& gate = maya::platform::idle_gate();
         uint64_t gate_seen = 0;
         bool deep = false;
@@ -17295,7 +17471,13 @@ struct Model::Impl {
                     continue;
                 }
                 cpu_relax();
-                if (quiet > std::chrono::milliseconds(2)) std::this_thread::sleep_for(std::chrono::microseconds(20));
+                if (quiet > std::chrono::milliseconds(2)) {
+                    // (Windows sleeps a whole timer tick however short the ask - 1 ms at the engine's resolution: the
+                    //  next window's first route, a draft or a sampling later, waited it out.  MAYA_DS4_SERVICE_YIELD
+                    //  (1 on Windows; 0 = the 20 us sleep) gives the core away only while another thread wants it)
+                    if (kYield) std::this_thread::yield();
+                    else std::this_thread::sleep_for(std::chrono::microseconds(20));
+                }
                 continue;
             }
             deep = false;
