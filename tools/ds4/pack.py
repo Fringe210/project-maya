@@ -261,7 +261,7 @@ def use_drafter_experts(st: SafeTensors, model: pathlib.Path, donor: pathlib.Pat
     experts = t.get("dspark_n_routed_experts", 0)
     if not t.get("dspark_block_size") or blocks <= 0 or experts <= 0:
         raise ValueError("the base model has no DSpark routed experts")
-    ref = os.path.relpath(donor, model)
+    ref = os.path.relpath(donor, model).replace(os.sep, "/")
     if any(c.isspace() for c in ref):
         raise ValueError("the donor's path relative to the base model must contain no whitespace")
     if ref in st.files:

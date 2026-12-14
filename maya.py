@@ -959,10 +959,17 @@ FAMILIES =("glm", "deepseek", "minimax", "qwen", "hy4", "ik2")
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 
+def cuda_target(target: str) -> str:
+    """Only the CUDA build of this checkout links GLM, DeepSeek and MiniMax together."""
+    if target in ("maya", "maya-ds4", "maya-mm3") and BUILD == ROOT / "build" and (ROOT / "src/program/backend_main.cpp").is_file():
+        return "maya-backend"
+    return target
+
+
 def exe_for_target(target: str) -> Path:
     """The engine binary for a build target name ("maya" or "maya-ds4"; EXE's and DS4_EXE's own stems) - resolved
     fresh on every call since select_build_backend() reassigns EXE/DS4_EXE once the backend (cuda/hip) is known."""
-    if BUILD.name == "build" and target in ("maya", "maya-ds4", "maya-mm3", "maya-backend"):
+    if cuda_target(target) == "maya-backend":
         return BUILD / ("maya-backend.exe" if WIN else "maya-backend")
     if target == "maya-glm-helper":                    # (GLM's AMD helper program for the two-GPU mode: mixed_builds)
         return BUILD / ("maya-glm-helper.exe" if WIN else "maya-glm-helper")
@@ -970,7 +977,7 @@ def exe_for_target(target: str) -> Path:
         return BUILD / ("maya-ling.exe" if WIN else "maya-ling")
     if target == "maya-qwen4moe":
         return BUILD / ("maya-qwen4moe.exe" if WIN else "maya-qwen4moe")
-    return {"maya": EXE, "maya-ds4": DS4_EXE, "maya-mm3": MM3_EXE, "maya-backend": BUILD / ("maya-backend.exe" if WIN else "maya-backend"), "maya-hy4": HY4_EXE, "maya-ik2": IK2_EXE}[target]
+    return {"maya": EXE, "maya-ds4": DS4_EXE, "maya-mm3": MM3_EXE, "maya-hy4": HY4_EXE, "maya-ik2": IK2_EXE}[target]
 GLM_ARCHS = ("glm5-next", "glm5next")             # llama.cpp's spelling and unsloth's
 
 
@@ -3794,9 +3801,9 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     (--rebuild: every engine the PC uses) in the same build; the exact commands are printed as they run.  soft: an
     update's rebuild (refresh_engine) - a failure stops with the reason and says that the engine from before is not
     started (#805)."""
-    if target in ("maya", "maya-ds4", "maya-mm3"):
-        target = "maya-backend"
-    also = tuple(dict.fromkeys("maya-backend" if t in ("maya", "maya-ds4", "maya-mm3") else t for t in also))
+    target = cuda_target(target)
+    also = tuple(dict.fromkeys(cuda_target(t) for t in also))
+
     def stop(what):
         msg = f"the engine build stopped while {what} (the reason is above)"
         hint = ("common causes: 'unsupported Microsoft Visual Studio version' - CUDA 12.x needs Visual Studio 2019 or "
@@ -4410,6 +4417,7 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
             ok(f"HIP engine already compiled: {exe}")
             return meta
         return compile_engine_hip(pc, llama, src, target=target, also=every[1:])
+    target = cuda_target(target)
     archs = archs_in_use(pc["archs"])                  # (the other installed models' cards too)
     if (exe.exists() and not a.rebuild and meta.get("src") == src and set(archs) <= set(meta.get("archs", []))
             and target in (meta.get("targets") or ["maya"])
@@ -8105,13 +8113,16 @@ def server_command(cfg_path: Path, a) -> tuple:
     it).  The engine is compiled again first when its source changed (an update)."""
     cfg = read_json(cfg_path)
     family = config_family(cfg)
-    if cfg.get("backend", "cuda") == "cuda" and family in ("glm", "deepseek", "minimax", "qwen"):
-        cfg["exe"] = str(ROOT / "build" / ("maya-backend.exe" if WIN else "maya-backend"))
+    check_parallel(a, family, cfg)
+    # Migrate this checkout's own CUDA launchers. External executables have their own CLI.
+    local_build = ROOT / "build"
+    if (cfg.get("backend", "cuda") == "cuda" and family in ("glm", "deepseek", "minimax", "qwen")
+            and Path(cfg.get("exe", "")).resolve().parent == local_build.resolve()):
+        cfg["exe"] = str(local_build / ("maya-backend.exe" if WIN else "maya-backend"))
         cfg["cwd"] = str(ROOT)
         if "--family" not in cfg.get("args", []):
             cfg["args"] = ["--family", family] + cfg.get("args", [])
         cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
-    check_parallel(a, family, cfg)
     rename_programs()
     renamed = fix_config_names(cfg)                    # (v1.1.16's names: the programs, and the settings as MAYA_*)
     try:

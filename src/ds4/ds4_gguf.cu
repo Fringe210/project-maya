@@ -2136,7 +2136,9 @@ void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t 
 }
 
 void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s) {
+#if !defined(MAYA_DS4_IQ_ONLY)
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: a's cpu_part / cpu_flag - the answer's ring slot; the plan itself is device side)
+#endif
     if (!mx_geometry("moe_gate_up", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
     Scratch* sc = scratch(s);
     if (sc == nullptr) return;
@@ -2164,7 +2166,9 @@ void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s)
 }
 
 void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s) {
+#if !defined(MAYA_DS4_IQ_ONLY)
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the combine's cpu_part / cpu_flag / cpu_picks - the answer's ring slot)
+#endif
     if (!mx_geometry("moe_down", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
     Scratch* sc = scratch(s);
     if (sc == nullptr) return;
@@ -2207,7 +2211,9 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
 }
 
 bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
+#if !defined(MAYA_DS4_IQ_ONLY)
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the wait / the answer's ring slot, both inside a)
+#endif
     if (a.T < 1 || a.T > kMaxEnt || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
         a.part == nullptr || a.out == nullptr) {
         std::fprintf(stderr, "ds4 gguf win_experts: not covered (T %d)\n", a.T);
