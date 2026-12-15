@@ -1,0 +1,38 @@
+{
+ "since": 1797291460.1444683,
+ "models": {
+  "maya-ds4-test.json": {
+   "since": 1797291460.1445546,
+   "bands": {
+    "base": {
+     "input": 16716,
+     "cached": 16323,
+     "output": 1958,
+     "requests": 9
+    },
+    "peak": {
+     "input": 0,
+     "cached": 0,
+     "output": 0,
+     "requests": 0
+    }
+   },
+   "model": "deepseek-v4.1-flash",
+   "quant": "Maya-S"
+  }
+ },
+ "prices": {},
+ "usage": {
+  "since": 1797291460.144563,
+  "days": {
+   "2026-12-15": {
+    "api\tdeepseek-v4.1-flash\tPython-urllib": [
+     33039,
+     16323,
+     1958,
+     9
+    ]
+   }
+  }
+ }
+}

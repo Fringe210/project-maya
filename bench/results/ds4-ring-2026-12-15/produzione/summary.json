@@ -1,0 +1,19 @@
+{
+ "now": {
+  "decode_tps_code": 58.46,
+  "runs": [
+   52.5,
+   66.0
+  ],
+  "ms_round": [
+   65.4,
+   42.7
+  ],
+  "helper_ms": [
+   0.455,
+   0.835
+  ],
+  "acceptance": 83.6
+ },
+ "problems": []
+}

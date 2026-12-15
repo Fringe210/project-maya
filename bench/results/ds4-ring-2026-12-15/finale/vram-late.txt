@@ -1,0 +1,1 @@
+0.1.27 Dec 14 2026 22:37:03 | E:\Maya-data\models\DeepSeek-V4.1-Flash-1017-GGUF\Maya-S\maya-ds4 | 0000:2D:00.0 NVIDIA RTX PRO 6000 Blackwell Workstation Edition | late ctx 524288 seqs 1 tp 1 chunk -1 dspark 1 vision 1 share 1000	1024
