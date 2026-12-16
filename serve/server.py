@@ -202,6 +202,17 @@ def mac_free_bytes() -> int | None:
 
 def pid_gone(pid: int) -> bool:
     """Whether a process has ended (gone, or a zombie that only waits to be reaped: its memory is already freed)."""
+    if os.name == "nt":
+        # Windows os.kill(pid, 0) can terminate the process. Poll a wait-only handle.
+        import _winapi
+        try:
+            handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+        except OSError as exc:
+            return exc.winerror == 87  # ERROR_INVALID_PARAMETER for a PID that no longer exists
+        try:
+            return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0
+        finally:
+            _winapi.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

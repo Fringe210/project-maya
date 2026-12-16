@@ -701,7 +701,7 @@ class GpuRelease(unittest.TestCase):
         import subprocess as sp
         from serve import server as SV
         self.assertFalse(SV.pid_gone(os.getpid()))
-        p = sp.Popen(["true"])
+        p = sp.Popen([sys.executable, "-c", "pass"])
         p.wait()
         self.assertTrue(SV.pid_gone(p.pid))
 
