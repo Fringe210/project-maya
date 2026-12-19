@@ -54,13 +54,14 @@
   `maya-nemochonk\tokenizer`), refusal direction in `F:\model\refusal-directions`. F: is a USB SSD (Crucial X6): the
   model needs it plugged in. SHA-256 checked against `tools/nemochonk/download.json` (v1.2.31 pins).
 - Config `maya-nemochonk-maya-l.json` (git-ignored), written by
-  `maya.py --setup --model nemochonk-maya-l --models-dir F:\model --context 262144 --gpus 0 --no-start --yes`:
-  RTX PRO 6000 only (the W7800 is not used by this engine), 262144 context, KV auto (2.81 GiB), MTP drafting auto,
-  vision on demand, ablation loaded but off.
+  `maya.py --setup --model nemochonk-maya-l --models-dir F:\model --context 1048576 --gpus 0 --no-start --yes`:
+  RTX PRO 6000 only (the W7800 is not used by this engine), the trained 1048576 context, KV auto (7.03 GiB: K/V
+  in q8 above 512K, indexer keys f16), MTP drafting auto, vision on demand, ablation loaded but off.
 - Start: `AVVIA-MISTRAL-NANO.bat` (local, untracked: refuses to start while `maya-backend.exe` runs, since both use
   the RTX and port 8080) or `run-maya-nemochonk-maya-l.bat` (the setup's). `START-MAYA.bat`'s menu lists only
   DeepSeek, GLM and MiniMax.
 - Verified 2026-12-19: whole model on the RTX (40 layers, 52.7 GiB + MTP), first load 233 s from F:, 33 s warm;
+  at 1M context 71.0 of 102.6 GB VRAM in use after load (66.4 at 256K), 31.7 GB free;
   answers at 170-235 tok/s, thinking at 163-180 tok/s, 302 new prompt tokens in 146 ms; MTP drafts 68-77% kept.
   `bench/results/merge-v1.2.31-2026-12-19/CONFRONTO.md`.
 

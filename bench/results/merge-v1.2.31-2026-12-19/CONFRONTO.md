@@ -33,10 +33,13 @@ richieste del 9 novembre (`replay.py`), ordine ABBA. Tra una prova e l'altra cam
 
 - Scaricato in `F:\model\NemoChonk-Nano-95B-A7B-Preview` con `curl` (Python non passa il controllo TLS su questo PC),
   alle revisioni fissate dalla v1.2.31: due parti di Maya-L (59,96 GB) e il visore (3,34 GB), SHA-256 verificati. F: è un SSD USB (Crucial X6).
-- Setup: `maya.py --setup --model nemochonk-maya-l --models-dir F:\model --context 262144 --gpus 0 --no-start --yes`
+- Setup: `maya.py --setup --model nemochonk-maya-l --models-dir F:\model --context 1048576 --gpus 0 --no-start --yes`
+  (prima 262144, rifatto a 1M dopo le prove)
   ha scritto `maya-nemochonk-maya-l.json` e `run-maya-nemochonk-maya-l.bat`; per l'avvio c'è anche
   `AVVIA-MISTRAL-NANO.bat` (controlla che DeepSeek non sia acceso).
-- Tutto il modello sulla RTX: 40 layer, 52,7 GiB più l'MTP; cache KV a 256K 2,81 GiB. La W7800 non è usata.
+- Tutto il modello sulla RTX: 40 layer, 52,7 GiB più l'MTP. La W7800 non è usata.
+- Contesto: il modello è addestrato su 1.048.576 token. Cache KV 2,81 GiB a 256K, 7,03 GiB a 1M (`kv auto`: K/V
+  in q8 sopra 512K). VRAM dopo il caricamento: 66,4 GB a 256K, 71,0 GB a 1M su 102,6.
 - Pronto in 233 s al primo avvio (lettura da F:), 33 s con la cache del disco calda (motore 23 s).
 
 | Domanda | Prompt | Ragionamento | Risposta |
@@ -47,6 +50,9 @@ richieste del 9 novembre (`replay.py`), ordine ABBA. Tra una prova e l'altra cam
 Ragionamento chiuso al budget della prova (`max_tokens` 600). Il passaggio alla risposta rilegge 302 token nuovi
 in 146 ms (2068 t/s). Bozze MTP accettate: 68-77% (148-220 proposte per fase). Nella prima prova, a freddo:
 ragionamento 301 token a 179,7 t/s, risposta 202 token a 235,4 t/s.
+
+A 1M (`mistral-smoke/`; le prove a 256K sono in `mistral-smoke-256k/`): ragionamento 301 token a 165-178 t/s,
+risposte 203 token a 251,2 t/s e 299 token a 202,5 t/s. La velocità non cambia con il contesto massimo.
 
 ## File
 

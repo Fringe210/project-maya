@@ -1,38 +1,38 @@
 {
-  "id": "chatcmpl-8152b40eb91f49c2b9409cff",
+  "id": "chatcmpl-0631187e2f55469e9c22ccf4",
   "object": "chat.completion",
-  "created": 1797691208,
+  "created": 1797692249,
   "model": "nemochonk-nano-95b",
   "choices": [
     {
       "index": 0,
       "message": {
         "role": "assistant",
-        "content": "```python\nfrom math import isqrt\n\ndef numeri_primi(n):\n    \"\"\"Restituisce i numeri primi <= n con il crivello di Eratostene.\"\"\"\n    if n < 2:\n        return []\n\n    setaccio = bytearray(b\"\\x01\") * (n + 1)\n    setaccio[0:2] = b\"\\x00\\x00\"  # 0 e 1 non sono primi\n\n    for p in range(2, isqrt(n) + 1):\n        if setaccio[p]:  # p è primo: eliminiamo i suoi multipli\n            setaccio[p * p : n + 1 : p] = b\"\\x00\" * ((n - p * p) // p + 1)\n\n    return [i for i in range(2, n + 1) if setaccio[i]]\n\n\nprint(numeri_primi(30))  # [2, 3, 5, 7, 11, 13, 17, 19, 23, 29]\n```",
-        "reasoning_content": "L'utente chiede in italiano una funzione Python che restituisca i numeri primi fino a N con il crivello di Eratostene, con un breve commento. Devo rispondere in italiano, fornire codice con breve commento, magari esempio d'uso. Devo essere conciso ma utile. Considerare dettaglio: funzione eratosthenes(n) restituisce lista primi <= n. Gestire n<2. Implementazione con bytearray o lista bool. Crivello standard: sieve = bytearray(b'\\x01')*(n+1); sieve[0:2]=b'\\x00\\x00' se n>=2; per p in range(2, isqrt(n)+1): if sieve[p]: sieve[p*p:n+1:p] = b'\\x00' * (((n - p*p)//p)+1). Poi [i for i,...]. Ma può essere troppo complesso per breve. Versione semplice con lista True e slicing. Commento breve. Esempio print(eratosthenes(30)) # [2,3,...29]. Fornisco codice:\n\nfrom math import isqrt\n\ndef numeri_primi(n):\n    \"\"\"Restituisce i numeri primi <= n usando il crivello di Eratostene.\"\"\"\n    if n < 2:\n        return []\n    setaccio = bytearray(b\"\\x01\") * (n + 1)\n    setaccio[0:2] = b\"\\x"
+        "content": "```python\nfrom math import isqrt\n\ndef primi_fino_a(n):\n    \"\"\"Restituisce tutti i numeri primi minori o uguali a n.\"\"\"\n    if n < 2:\n        return []\n\n    # Crivello di Eratostene: elimina i multipli di ogni numero primo trovato.\n    setaccio = [True] * (n + 1)\n    setaccio[0] = setaccio[1] = False\n\n    for p in range(2, isqrt(n) + 1):\n        if setaccio[p]:\n            setaccio[p * p : n + 1 : p] = [False] * (((n - p * p) // p) + 1)\n\n    return [i for i, primo in enumerate(setaccio) if primo]\n```\n\nEsempio: `primi_fino_a(20)` restituisce `[2, 3, 5, 7, 11, 13, 17, 19]`.",
+        "reasoning_content": "I'll respond in Italian. User: \"Scrivi una funzione Python che restituisce i numeri primi fino a N con il crivello di Eratostene, con un breve commento.\" I'll write function, brief comment. I should be concise, code with docstring or comment. Should decide inclusive N. Return list primes <= N. Handle N<2. Efficient slicing perhaps simple standard. Could provide:\n\ndef numeri_primi(n):\n    \"\"\"Restituisce tutti i numeri primi minori o uguali a n.\"\"\"\n    if n < 2:\n        return []\n    setaccio = [True] * (n + 1)\n    setaccio[0] = setaccio[1] = False\n    for p in range(2, int(n ** 0.5) + 1):\n        if setaccio[p]:\n            setaccio[p*p:n+1:p] = [False] * (((n - p*p) // p) + 1)\n    return [i for i, è_primo in enumerate(setaccio) if è_primo]\n\n# Crivello di Eratostene: ...\nPerhaps brief comment above. Avoid accented variable perhaps okay. Could simpler loops, easier. User wants brief comment, no need elaborate. Use math.isqrt robust. Code:\n\nfrom math import isqrt\n\ndef primi_fino_a(n):\n    \"\"\"Restituisce i numeri primi <= n usando il crivello di Eratostene.\"\"\"\n"
       },
       "finish_reason": "stop"
     }
   ],
   "usage": {
     "prompt_tokens": 45,
-    "completion_tokens": 526,
-    "total_tokens": 571,
+    "completion_tokens": 504,
+    "total_tokens": 549,
     "prompt_tokens_details": {
-      "cached_tokens": 0
+      "cached_tokens": 44
     }
   },
   "timings": {
-    "cache_n": 0,
-    "prompt_n": 45,
-    "prompt_ms": 146.0,
-    "prompt_per_token_ms": 3.244,
-    "prompt_per_second": 308.2,
-    "predicted_n": 526,
-    "predicted_ms": 967.6,
-    "predicted_per_token_ms": 4.3,
-    "predicted_per_second": 232.5,
-    "draft_n": 207,
-    "draft_n_accepted": 158
+    "cache_n": 44,
+    "prompt_n": 1,
+    "prompt_ms": 32.5,
+    "prompt_per_token_ms": 32.5,
+    "prompt_per_second": 30.8,
+    "predicted_n": 504,
+    "predicted_ms": 808.0,
+    "predicted_per_token_ms": 3.98,
+    "predicted_per_second": 251.2,
+    "draft_n": 194,
+    "draft_n_accepted": 149
   }
 }
