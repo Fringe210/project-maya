@@ -1,0 +1,2 @@
+0.1.27 Dec 16 2026 17:16:22 | E:\Maya-data\models\DeepSeek-V4.1-Flash-1214-GGUF\Maya-S\maya-ds4 | 0000:2D:00.0 NVIDIA RTX PRO 6000 Blackwell Workstation Edition | IQ2_XXS/IQ2_XXS/IQ2_XXS 9123840 B | 16 threads, 2 readers, copies	0.3945 0.1346 0.5821 0.2000 0.0000 4.5619 0 0.0000 0.0000 0 0
+0.1.27 Dec 16 2026 17:16:22 | E:\Maya-data\models\DeepSeek-V4.1-Flash-1214-GGUF\Maya-S\maya-ds4 | 0000:2D:00.0 NVIDIA RTX PRO 6000 Blackwell Workstation Edition | lane	on

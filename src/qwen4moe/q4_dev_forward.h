@@ -53,6 +53,7 @@ struct q4a_fb {
     int32_t       k0 = 0, k_il = 0;       // moe_x, moe_comb: the slots per input, the slots summed (in slot order)
     const float * wts = nullptr;          // moe_comb: the routing weights [T][lwt]
     int32_t       lwt = 0;
+    const int32_t * idx = nullptr;        // optional moe_comb_bf16 row remap: idx[slot] -> row in a
 };
 
 // The prompt workspace of the tensor-core matrix products (the buffers a prompt-sized step converts its weights
@@ -251,6 +252,7 @@ struct q4_fwd {
     uint8_t *       rec = nullptr;        // the step record on the device
     uint8_t *       state = nullptr;      // [n_slots] state blocks of sl->slot_bytes
     uint8_t *       win = nullptr;        // verify-window snapshots [win_cap - 1] blocks of sl->slot_bytes
+    uint8_t *       snap_prev = nullptr;  // optional fused restore-point snapshot at token T-2 (1 block of slot_bytes)
     uint8_t *       pages = nullptr;
     uint8_t *       ram_pages = nullptr;  // hybrid KV: pinned/mapped RAM pool for page p >= vram_pages
     int32_t         vram_pages = 0;       // pages [0 .. vram_pages-1] in `pages`, [vram_pages..] in `ram_pages`
@@ -302,6 +304,16 @@ std::vector<int> q4_dev_forward_kept_bufs();
 // read of a RAM-held expert a chunk), or falls to the per-slot path when a table is in the way (one read a pick).
 // Today: FITQ experts yes, GGUF experts no. The memory plan weighs experts in RAM by it (q4_kv_to_ram).
 bool q4_dev_forward_tables_batched(const q4::model & m);
+
+// Whether moe() uses the batched grouped-GEMM prompt path (`pf`) for a chunk of T inputs. FITQ routed experts keep
+// the batched path even when drive-tier experts are present because prepare() stages every selected drive-tier expert
+// into the ring and updates the device pointer tables before `pf` launches; non-FITQ contiguous tables keep the
+// !has_drive guard.
+inline bool q4_dev_forward_moe_batched(int64_t T, bool prefill, bool has_drive, const q4_wdesc & down) {
+    return T > 8 && prefill &&
+           ((down.experts == nullptr && down.data != nullptr && !has_drive) ||
+            (down.type == q4::T_FITQ && down.experts != nullptr));
+}
 
 // The residual stream buffer (B_RES, [T_cap][D] floats) of a forward stage (used for peer hops between devices).
 float * q4_dev_forward_res(q4_fwd & f);

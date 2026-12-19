@@ -2,8 +2,9 @@
 
 ## Settings to keep
 
-- Engine: DeepSeek-V4.1-Flash-1017 **Maya-S**, native pack in
-  `E:\Maya-data\models\DeepSeek-V4.1-Flash-1017-GGUF\Maya-S\maya-ds4`.
+- Engine: DeepSeek-V4.1-Flash-1214 **Maya-S** (since 2026-12-17; the 1017 pack is no longer on disk), native pack in
+  `E:\Maya-data\models\DeepSeek-V4.1-Flash-1214-GGUF\Maya-S\maya-ds4`, 524288 context, slots in
+  `E:\project-maya\data\ds4-slots-1214`.
 - `E:\project-maya\maya-ds4.json` (ignored by git) must contain:
   - `--dspark on`
   - `--mmap-experts off`
@@ -29,10 +30,39 @@
   `helper check passed`. Switches for A/B tests: `MAYA_DS4_HIP_RING=0`, `MAYA_DS4_SERVICE_YIELD=0`.
   Results and scripts: `bench/results/ds4-ring-2026-12-15/CONFRONTO.md`.
   Binaries before the ring: `build/maya-backend-v1216-pre-ring.exe`, `build/maya-hhelper-v1216-pre-ring.dll`.
-- Last verified: v1.2.16 + HIP ring (`3d5a6256`), 2026-12-15. On the 9 November fixture's code answers 87.1-87.5
-  tok/s (69.4 for the same build without ring and yield); in production, warm, 96.2 tok/s with ~1 ms a token of
-  helper wait; 8230 CPU-lane experts (90.5 GB) copied into RAM.
-- Disk E: was down to 3.3 GB free on 2026-12-15: under 8 GB the server keeps conversations in RAM only.
+- Last verified: v1.2.31 merge + HIP ring, 2026-12-19, on DeepSeek-V4.1-Flash-1214 Maya-S (production profile, the
+  9 November fixture, ABBA against v1.2.19 + ring): 93.1 and 98.7 tok/s on the code answers against 96.9 and 107.3
+  before; the engine's work a verify round is the same or slightly lower (whole round 29.0 against 29.3-29.5 ms), the
+  decode figure follows the tokens accepted a round (2.70-3.16, sampled text). 4384 experts (40 GB) on the W7800,
+  6373 CPU-lane experts (58.1 GB) copied into RAM, ~1.3-1.6 ms a token of helper wait.
+  `docs/MERGE-V1.2.31.md`, `bench/results/merge-v1.2.31-2026-12-19/`.
+  Binaries before v1.2.31: `build/maya-backend-v1219-pre-1231.exe`, `build/maya-hhelper-v1219-pre-1231.dll`,
+  `build/MAYA-BUILD-v1219-pre-1231.json`; branch `backup/pre-1231-20261219`.
+- Earlier: v1.2.16 + HIP ring (`3d5a6256`), 2026-12-15, on the 1017 Maya-S: 87.1-87.5 tok/s on the fixture (69.4
+  without ring and yield), 96.2 warm in production.
+- Disk E: was down to 3.3 GB free on 2026-12-15 (33 GB on 2026-12-19): under 8 GB the server keeps conversations in
+  RAM only.
+- On 2026-12-19 two transient data errors under full load: a SHA-256 of a correct 44 GB file computed wrong once, and
+  once `HIP upload: helper: uploaded expert byte mismatch` at load (the next start passed, same experts). If loads
+  fail that way again, test the RAM before suspecting the code.
+- Python's `requests` (huggingface_hub, `hf download`) fails the TLS check on this PC (`CERTIFICATE_VERIFY_FAILED`);
+  `curl` works. maya.py's own setup downloads worked on 2026-12-19.
+
+## Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) Maya-L
+
+- Files in `F:\model\NemoChonk-Nano-95B-A7B-Preview` (`Maya-L\` two shards, `vision\` mmproj, tokenizer in
+  `maya-nemochonk\tokenizer`), refusal direction in `F:\model\refusal-directions`. F: is a USB SSD (Crucial X6): the
+  model needs it plugged in. SHA-256 checked against `tools/nemochonk/download.json` (v1.2.31 pins).
+- Config `maya-nemochonk-maya-l.json` (git-ignored), written by
+  `maya.py --setup --model nemochonk-maya-l --models-dir F:\model --context 262144 --gpus 0 --no-start --yes`:
+  RTX PRO 6000 only (the W7800 is not used by this engine), 262144 context, KV auto (2.81 GiB), MTP drafting auto,
+  vision on demand, ablation loaded but off.
+- Start: `AVVIA-MISTRAL-NANO.bat` (local, untracked: refuses to start while `maya-backend.exe` runs, since both use
+  the RTX and port 8080) or `run-maya-nemochonk-maya-l.bat` (the setup's). `START-MAYA.bat`'s menu lists only
+  DeepSeek, GLM and MiniMax.
+- Verified 2026-12-19: whole model on the RTX (40 layers, 52.7 GiB + MTP), first load 233 s from F:, 33 s warm;
+  answers at 170-235 tok/s, thinking at 163-180 tok/s, 302 new prompt tokens in 146 ms; MTP drafts 68-77% kept.
+  `bench/results/merge-v1.2.31-2026-12-19/CONFRONTO.md`.
 
 ## Branch merges and conflicts
 

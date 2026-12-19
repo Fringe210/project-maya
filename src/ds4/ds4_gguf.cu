@@ -1,5 +1,6 @@
 // src/ds4/ds4_gguf.cu - a GGUF's BF16 matrices and MXFP4 experts on the device (see ds4_gguf.cuh).
 #include "ds4_gguf.cuh"
+#include "maya/kernels/dp4a.hpp"
 #include "ds4_pdl.cuh"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 
@@ -2210,7 +2211,31 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     check("moe_down");
 }
 
-bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
+bool win_experts_combine(const x3::WinArgs& a, cudaStream_t s) {
+#if !defined(MAYA_DS4_IQ_ONLY)
+    graphs::Dyn dyn;
+#endif
+    CombArgs c{};
+    c.plan_ptr = a.plan_ptr;
+    c.plan_w = a.plan_w;
+    c.part = a.part;
+    c.cpu_part = a.cpu_part;
+    c.cpu_stride = a.cpu_stride != 0 ? a.cpu_stride : (size_t) a.n_embd;
+    c.cpu_flag = a.cpu_flag;
+    c.cpu_picks = a.cpu_picks;
+    c.cpu_pick_stride = a.cpu_pick_stride;
+    c.cpu_pmask = a.cpu_pmask;
+    c.sh_out = a.sh_out;
+    c.out = a.out;
+    c.out_stride = a.out_stride;
+    c.k = a.k;
+    c.n_embd = a.n_embd;
+    pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
+    check("win_experts_combine");
+    return true;
+}
+
+bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skip_combine) {
 #if !defined(MAYA_DS4_IQ_ONLY)
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the wait / the answer's ring slot, both inside a)
 #endif
@@ -2259,25 +2284,12 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
     if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
     else iq::down(ia, groups, a.T, s);
+    if (skip_combine) {
+        check("win_experts");
+        return true;
+    }
     if (a.wait_ptr != nullptr) pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);
-    CombArgs c{};
-    c.plan_ptr = a.plan_ptr;
-    c.plan_w = a.plan_w;
-    c.part = a.part;
-    c.cpu_part = a.cpu_part;
-    c.cpu_stride = a.cpu_stride != 0 ? a.cpu_stride : (size_t) a.n_embd;
-    c.cpu_flag = a.cpu_flag;
-    c.cpu_picks = a.cpu_picks;
-    c.cpu_pick_stride = a.cpu_pick_stride;
-    c.cpu_pmask = a.cpu_pmask;
-    c.sh_out = a.sh_out;
-    c.out = a.out;
-    c.out_stride = a.out_stride;
-    c.k = a.k;
-    c.n_embd = a.n_embd;
-    pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
-    check("win_experts");
-    return true;
+    return win_experts_combine(a, s);
 }
 
 namespace {

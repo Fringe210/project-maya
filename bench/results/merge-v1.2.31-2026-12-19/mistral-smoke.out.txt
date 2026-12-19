@@ -1,0 +1,6 @@
+ready=True after 33 s
+[0] wall 3.3 s  prompt 45 tok @ 308.2 t/s  answer 526 tok @ 232.5 t/s  drafts 158/207
+    ```python | from math import isqrt |  | def numeri_primi(n): |     """Restituisce i numeri primi <= n con il crivello di Eratostene.""" |     if n < 2: |         return [] |  |     setaccio = bytearray(b"\x01") * (n + 1) |     setaccio[0:2] = b"\x00\x00"  # 0 e 1 non sono primi |  |     for p in range(2, isqrt(n) + 1): |  
+[1] wall 3.57 s  prompt 1 tok @ 31.7 t/s  answer 570 tok @ 170.5 t/s  drafts 140/201
+    Una cache **LRU** (*Least Recently Used*) conserva un numero massimo di elementi, eliminando per primo quelli meno recently usati.   | Quando un elemento viene letto o aggiornato, diventa il più recentemente usato.   | Se la cache è piena e si inserisce un nuovo elemento, viene rimosso quello in cima al
+stopped
