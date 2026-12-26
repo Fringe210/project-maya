@@ -69,3 +69,21 @@ Italian Windows locale (`2,0 GB/s`, `10.240`, `0,5 GB` where the tests expect `2
 sent with a chunked header. `SharedSettings.test_only_strata_s_own_page_may_set_them` reset its connection once
 during the full run while two builds loaded the CPU; alone it passes three runs out of three, and pure upstream's full
 run had one such reset in another test (`ModelManagement.test_on_unless_the_config_turns_it_off`).
+
+DeepSeek-V4.1-Flash-1214 Maya-S, the production profile (`maya-ds4.json`: 524288 context, DSpark on, mmap-experts off,
+the W7800 ring, `MAYA_DS4_LATE_MB=1024`), the 9-request fixture of 9 November, ABBA order. Only the engine and the DLL
+change between runs; both sides built with the uncommitted GLM work. Results in
+`bench/results/merge-v1.2.42-2026-12-26/`.
+
+| Run | Decode (code answers) | Tokens a round | Verify a round | Whole round | Prefill 16K | Return |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pre-1242` (v1.2.31) | 98.46 t/s | 2.89 | 21.87 ms | 29.4 ms | 957 t/s | 0.187 s |
+| `v1242` | 101.48 t/s | 2.87 | 20.25 ms | 28.3 ms | 1271 t/s | 0.178 s |
+| `v1242-b` | 105.17 t/s | 2.92 | 21.43 ms | 27.7 ms | 1265 t/s | 0.177 s |
+| `pre-1242-b` (v1.2.31) | 102.52 t/s | 2.92 | 21.76 ms | 28.5 ms | 954 t/s | 0.185 s |
+
+The 16K document prefill is 33% faster (1268 against 956 t/s, both runs of each side). Decode is 103.3 against 100.5
+t/s (+2.8%) at the same tokens accepted a round (2.87-2.92): the whole round is 28.0 against 29.0 ms. Free VRAM on the
+RTX after load: 1687 MiB against 1585-1589. Every run: ring mode, helper check passed, 4384 experts on the W7800,
+~6330 CPU-lane experts (53.8 GB) in RAM, 1.1-1.6 ms of helper wait a token, no fallback, the three document codes
+recovered, 16323 tokens reused on the return, no load error.

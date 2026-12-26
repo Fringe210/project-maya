@@ -30,7 +30,16 @@
   `helper check passed`. Switches for A/B tests: `MAYA_DS4_HIP_RING=0`, `MAYA_DS4_SERVICE_YIELD=0`.
   Results and scripts: `bench/results/ds4-ring-2026-12-15/CONFRONTO.md`.
   Binaries before the ring: `build/maya-backend-v1216-pre-ring.exe`, `build/maya-hhelper-v1216-pre-ring.dll`.
-- Last verified: v1.2.31 merge + HIP ring, 2026-12-19, on DeepSeek-V4.1-Flash-1214 Maya-S (production profile, the
+- Last verified: v1.2.42 merge (`5ba93efa`) + HIP ring, 2026-12-26, on DeepSeek-V4.1-Flash-1214 Maya-S (production
+  profile, the 9 November fixture, ABBA against v1.2.31): 101.5 and 105.2 tok/s on the code answers against 98.5 and
+  102.5 before, the 16K document prefill 1268 against 956 tok/s (+33%), whole round 28.0 against 29.0 ms at the same
+  tokens a round (2.87-2.92); 1687 MiB free on the RTX after load. `docs/MERGE-V1.2.42.md`,
+  `bench/results/merge-v1.2.42-2026-12-26/`. `maya-backend` defines `MAYA_DS4_HAS_SM120A` itself (CMakeLists): keep it
+  when upstream changes how `maya-ds4` gets it. Binaries before v1.2.42: `build/maya-backend-v1231-pre-1242.exe`,
+  `build/maya-hhelper-v1231-pre-1242.dll`, `build/maya-nemochonk-v1231-pre-1242.exe`,
+  `build/MAYA-BUILD-v1231-pre-1242.json`; branch `backup/pre-1242-20261226`; the GLM work before it in
+  `E:\Maya-data\glm-local-changes-2026-12-26.patch`.
+- Before: v1.2.31 merge + HIP ring, 2026-12-19, on DeepSeek-V4.1-Flash-1214 Maya-S (production profile, the
   9 November fixture, ABBA against v1.2.19 + ring): 93.1 and 98.7 tok/s on the code answers against 96.9 and 107.3
   before; the engine's work a verify round is the same or slightly lower (whole round 29.0 against 29.3-29.5 ms), the
   decode figure follows the tokens accepted a round (2.70-3.16, sampled text). 4384 experts (40 GB) on the W7800,

@@ -1,0 +1,82 @@
+[pre-1242] ready=True after 150 s
+ds4: HIP helper: ring mode - a window's layers queued on the device ahead of their requests (48 at most)
+ds4: helper check passed (1 expert formats)
+ds4: free VRAM (MiB) before -> after pinning the copied experts: CUDA0 1589 -> 1589
+{"label": "code-before-0", "wall_s": 3.501, "prompt_n": 58, "pps": 146.3, "n": 320, "tps": 104.0, "acc": "213/262", "helper": 44.549, "helper_ms": 1.247, "helper_fb": 0.0, "helper_dead": 0.0, "verify_ms": 2341.063, "rounds": 98.0}
+{"label": "code-before-1", "wall_s": 4.097, "prompt_n": 64, "pps": 241.6, "n": 320, "tps": 83.8, "acc": "180/225", "helper": 53.071, "helper_ms": 1.509, "helper_fb": 0.0, "helper_dead": 0.0, "verify_ms": 2729.891, "rounds": 126.0}
+{"label": "code-before-2", "wall_s": 2.822, "prompt_n": 58, "pps": 266.4, "n": 320, "tps": 123.4, "acc": "226/273", "helper": 44.475, "helper_ms": 1.352, "helper_fb": 0.0, "helper_dead": 0.0, "verify_ms": 1974.805, "rounds": 87.0}
+{"label": "code-before-3", "wall_s": 3.557, "prompt_n": 64, "pps": 273.3, "n": 320, "tps": 96.6, "acc": "192/241", "helper": 52.978, "helper_ms": 1.552, "helper_fb": 0.0, "helper_dead": 0.0, "verify_ms": 2434.743, "rounds": 117.0}
+{"label": "document-cold", "wall_s": 17.262, "prompt_n": 16324, "pps": 957.1, "n": 18, "tps": 124.7, "acc": "14/16", "helper": 43.4, "helper_ms": 0.847, "helper_fb": 0.0, "helper_dead": 0.0, "verify_ms": 130.872, "rounds": 4.0}
+{"label": "side", "wall_s": 0.192, "prompt_n": 25, "pps": 167.2, "n": 2, "tps": 64.3, "acc": "1/2", "helper": 58.333, "helper_ms": 1.006, "helper_fb": 0.0, "helper_dead": 0.0, "verify_ms": 27.415, "rounds": 1.0}
+{"label": "document-return", "wall_s": 0.187, "prompt_n": 1, "pps": 23.9, "n": 18, "tps": 144.0, "acc": "14/16", "helper": 43.2, "helper_ms": 1.049, "helper_fb": 0.0, "helper_dead": 0.0, "verify_ms": 110.896, "rounds": 4.0}
+{"label": "code-after-0", "wall_s": 3.466, "prompt_n": 58, "pps": 254.7, "n": 320, "tps": 99.2, "acc": "198/248", "helper": 41.93, "helper_ms": 1.371, "helper_fb": 0.0, "helper_dead": 0.0, "verify_ms": 2409.88, "rounds": 112.0}
+{"label": "code-after-1", "wall_s": 3.707, "prompt_n": 64, "pps": 280.8, "n": 320, "tps": 92.2, "acc": "186/243", "helper": 53.864, "helper_ms": 1.564, "helper_fb": 0.0, "helper_dead": 0.0, "verify_ms": 2631.317, "rounds": 124.0}
+{
+ "now": {
+  "decode_tps_code": 98.46,
+  "runs": [
+   104.0,
+   83.8,
+   123.4,
+   96.6,
+   99.2,
+   92.2
+  ],
+  "prefill_tps": 957.1,
+  "prefill_ms": 17054.8,
+  "return_s": 0.187,
+  "reused": 16323,
+  "ms_round": [
+   23.9,
+   21.7,
+   22.7,
+   20.8,
+   21.5,
+   21.2
+  ],
+  "helper_ms": [
+   1.247,
+   1.509,
+   1.352,
+   1.552,
+   1.371,
+   1.564
+  ],
+  "acceptance": 80.1
+ },
+ "problems": [],
+ "baseline_v1216_dopo_wsl": {
+  "decode_tps_code": 61.7,
+  "runs": [
+   57.5,
+   59.7,
+   71.5,
+   74.7,
+   66.4,
+   48.3
+  ],
+  "prefill_tps": 721.9,
+  "prefill_ms": 22612.1,
+  "return_s": 0.591,
+  "reused": 16323,
+  "ms_round": [
+   54.9,
+   50.8,
+   45.9,
+   37.0,
+   52.5,
+   44.3
+  ],
+  "helper_ms": [
+   2.174,
+   3.313,
+   3.296,
+   4.46,
+   3.979,
+   5.016
+  ],
+  "acceptance": 83.6
+ }
+}
+ALL CHECKS PASSED
+[pre-1242] stopped
