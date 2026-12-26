@@ -158,7 +158,7 @@ class NemoChonkModelsAndCatalog(unittest.TestCase):
                              "nemochonk_quant": "maya-l", "mtp": "builtin"}}
         self.assertTrue(models.nemochonk_has_mtp(cfg))
         caps = models.choices(cfg)
-        self.assertEqual(caps["draft"], ["auto", "mtp", "none"])
+        self.assertEqual(caps["draft"], ["auto", "mtp", "lookup", "mtp+lookup", "none"])
 
     def test_catalog_exposes_nemochonk_on_cuda_hip_intel(self):
         with tempfile.TemporaryDirectory() as td:
@@ -574,7 +574,7 @@ class NemoChonkPlatformSetup(unittest.TestCase):
                 self.assertNotIn(k, env_mw)
                 self.assertNotIn(k, env_sw)
 
-    def _run_setup_kv(self, ctx: int, kv_arg: str | None = None, prev: dict | None = None):
+    def _run_setup_kv(self, ctx: int, kv_arg: str | None = None, prev: dict | None = None, backend="cpu"):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             nc_home = d / maya.NEMOCHONK
@@ -585,7 +585,7 @@ class NemoChonkPlatformSetup(unittest.TestCase):
             fake_exe = d / "maya-nemochonk"
             fake_exe.write_bytes(b"bin")
             a = SimpleNamespace(
-                model=maya.NEMOCHONK, nemochonk_quant="maya-l", backend="cpu", yes=True,
+                model=maya.NEMOCHONK, nemochonk_quant="maya-l", backend=backend, yes=True,
                 plain=True, no_start=True, no_vision=True, check=False, rebuild=False,
                 model_dir=None, models_dir=str(d), context=ctx, kv=kv_arg, drafting=None,
                 port=8000, host="127.0.0.1", api_key=None, gpu=None, force_download=False,
@@ -599,11 +599,12 @@ class NemoChonkPlatformSetup(unittest.TestCase):
 
             with mock.patch.object(maya, "say"), \
                  mock.patch.object(maya, "ok", side_effect=oks.append), \
+                 mock.patch.object(maya, "ROOT", d), \
                  mock.patch.object(maya, "NEMOCHONK_EXE", fake_exe), \
-                 mock.patch.object(maya, "check_pc", return_value={"backend": "cpu", "gpus": []}), \
+                 mock.patch.object(maya, "check_pc", return_value={"backend": backend, "gpus": []}), \
                  mock.patch.object(maya, "preflight_download", return_value=True), \
                  mock.patch.object(maya, "tools_step", return_value=d / "llama"), \
-                 mock.patch.object(maya, "build_step", return_value={"backend": "cpu"}), \
+                 mock.patch.object(maya, "build_step", return_value={"backend": backend}), \
                  mock.patch.object(maya, "nemochonk_tokenizer_step", return_value=nc_home / "tok"), \
                  mock.patch.object(maya, "file_incomplete", return_value=None), \
                  mock.patch.object(maya, "sha256_checked", return_value=True), \
@@ -613,6 +614,87 @@ class NemoChonkPlatformSetup(unittest.TestCase):
             self.assertEqual(res, d / "cfg.json")
             self.assertEqual(len(written_kv), 1)
             return written_kv[0], oks
+
+    def test_custom_kv_profiles(self):
+        ctx = 524288
+        prefix = ["--backend", "cuda", "--max-context", str(ctx), "--kv-streaming", "auto"]
+        for k in range(2, 9):
+            for v in range(2, 9):
+                for fits in (8, 16):
+                    flags = ["--k", f"kvarn{k}", "--v", f"kvarn{v}", "--kv-tail", "1024",
+                             "--kv-kvarn-iters", str(fits)]
+                    cfg = {"exe": "maya-nemochonk", "args": prefix + flags, "gpu": [0]}
+                    self.assertEqual(models.shown_settings(cfg)["kv"], "custom")
+                    saved = models.apply(cfg, {"cpu_threads": 4})["args"]
+                    self.assertEqual(saved[:len(prefix + flags)], prefix + flags)
+                    profile = maya.NCKV.profile(saved, ctx, "cuda")
+                    self.assertEqual((profile.k, profile.v, profile.fit_iters, profile.tail), (k, v, fits, 1024))
+                    emitted = maya.nemochonk_platform_args({"backend": "cuda"}, Path("test.gguf"), ctx, profile, "off")
+                    self.assertEqual(emitted[emitted.index("--k"):-2], flags)
+                    self.assertNotIn("--kv", emitted)
+                    self.assertEqual(maya.nemochonk_kv_bytes(ctx, profile),
+                                     (980 + 128 * (k + v)) * 2**20 + 8 * 1280 * 1024)
+                    reset = models.apply(cfg, {"kv": "q8"})["args"]
+                    self.assertEqual(reset, prefix + ["--kv", "q8"])
+
+    def test_setup_ring_budget_independent_of_prefill_chunk(self):
+        flags = ["--k", "kvarn7", "--v", "kvarn7", "--kv-tail", "1024"]
+        budget = maya.nemochonk_kv_bytes(32768, "q8") - (8 << 20)
+        for chunk in ("512", "4096"):
+            prev = {"exe": "maya-nemochonk", "args": ["--backend", "cuda", "--prefill-chunk", chunk] + flags}
+            (_, profile), oks = self._run_setup_kv(32768, prev=prev, backend="cuda")
+            self.assertEqual(maya.nemochonk_kv_bytes(32768, profile), budget)
+            self.assertEqual(maya.nemochonk_kv_bytes(32768, profile, 8), budget - 32768 * 680)
+            self.assertTrue(any(f"cache up to ~{budget / (1 << 30):.2f} GiB" in line for line in oks))
+
+    def test_custom_setup_rerun(self):
+        for flags in (["--kv", "q8", "--kv-tail", "128"], ["--k", "kvarn3", "--v", "kvarn7"]):
+            prev = {"exe": "maya-nemochonk", "args": ["--backend", "cuda"] + flags, "gpu": [0]}
+            (_, profile), oks = self._run_setup_kv(32768, prev=prev, backend="cuda")
+            self.assertEqual(list(profile.args), flags)
+            self.assertFalse(any("switched" in line for line in oks))
+            (_, reset), _ = self._run_setup_kv(32768, "q8", prev, backend="cuda")
+            self.assertEqual(reset, "q8")
+            self.assertEqual(models.apply(prev, {"kv": "q8"})["args"].count("--kv-tail"), 0)
+            if profile.k:
+                self.assertEqual(maya.nemochonk_kv_bytes(129, profile),
+                                 8 * (4 * (1536 + 2048 * 10) + 129 * (136 + 1024)) + 129 * 680)
+            else:
+                self.assertEqual(maya.nemochonk_kv_bytes(32768, profile), 9 * 32768 * 680 + 8 * 256 * 1024)
+
+    def test_custom_kv_config_writer(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(maya, "ROOT", Path(td)), \
+             mock.patch.object(maya, "keep_config_backups"), mock.patch.object(maya, "write_run_script"), \
+             mock.patch.object(maya, "nemochonk_engine_flags", return_value=set()), mock.patch.object(maya, "ok"):
+            root = Path(td)
+            target = root / f"{Q.config_stem('nemochonk', 'maya-l')}.json"
+            flags = ["--v", "kvarn2", "--k", "kvarn8", "--kv-kvarn-iters", "8", "--kv-tail", "256"]
+            target.write_text(json.dumps({"args": flags + ["--kv-streaming", "off"]}), encoding="utf-8")
+            pc = {"backend": "cuda", "gpus": [{"index": 0}]}
+            for given in (None, "q8"):
+                a = SimpleNamespace(kv=given, parallel=None, web_ui=None)
+                path = maya.write_config_nemochonk(a, pc, None, root / "m.gguf", root, 8192, given or "auto",
+                                                    "auto", root, root, None, {})
+                args = json.loads(path.read_text(encoding="utf-8"))["args"]
+                self.assertEqual(args[args.index("--max-context") + 2:args.index("--drafting")],
+                                 ["--kv", "q8"] if given else flags)
+                self.assertEqual(maya.flag_value(args, "--kv-streaming"), "off")
+
+    def test_invalid_custom_kv(self):
+        pair = ["--k", "kvarn6", "--v", "kvarn4"]
+        for flags in (pair[:2], pair + ["--kv", "q8"], pair + ["--kv-kvarn-iters", "9"],
+                      ["--kv", "q8", "--kv-kvarn-iters", "16"], ["--kv", "f16", "--kv-tail", "128"],
+                      pair + ["--kv-tail", "1"], pair + ["--kv-tail", "1152"], pair + ["--kv-tail"],
+                      ["--k", "kvarn9", "--v", "kvarn2"], ["--k", "kvarn2", "--v", "q8"]):
+            cfg = {"exe": "maya-nemochonk", "args": ["--backend", "cuda"] + flags, "gpu": [0]}
+            with self.assertRaises(ValueError, msg=flags):
+                models.apply(cfg, {"context": 1024})
+            reset = models.apply(cfg, {"kv": "q8"})["args"]
+            self.assertEqual(reset, ["--backend", "cuda", "--max-context", "32768", "--kv", "q8"])
+        with self.assertRaisesRegex(ValueError, "CUDA"):
+            maya.NCKV.profile(pair, 4096, "hip")
+        with self.assertRaises(SystemExit):
+            self._run_setup_kv(32768, prev={"exe": "maya-nemochonk", "args": pair[:2]}, backend="cuda")
 
     def test_kv_defaults_to_auto_at_every_context(self):
         gguf = Path("/models/NemoChonk-00001-of-00002.gguf")
@@ -771,6 +853,354 @@ class NemoChonkPlatformSetup(unittest.TestCase):
         self.assertIn(f"{maya.NEMOCHONK}/Maya-M/NemoChonk-Nano-95B-A7B-Preview-Maya-M-IQ3_S-00001-of-00002.gguf", rels)
         self.assertIn(f"{maya.NEMOCHONK}/Maya-L/NemoChonk-Nano-95B-A7B-Preview-Maya-L-MXFP4-00001-of-00002.gguf", rels)
         self.assertIn(f"{maya.NEMOCHONK}/vision/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf", rels)
+
+    def test_nemochonk_mixed_gpus_two_direction_off_and_setup_preserve(self):
+        """Launcher recognizes NemoChonk for --mixed-gpus on/off on BOTH CUDA and HIP leads,
+        preserves helper keys across setup, skips partner refresh when off, and starts only the selected engine."""
+        from serve import mixed_gpus as MG
+        self.assertIn("maya-nemochonk", maya.mixed_targets())
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "build-cuda").mkdir()
+            (root / "build-hip").mkdir()
+            cuda_exe = root / "build-cuda" / "maya-nemochonk"
+            hip_exe = root / "build-hip" / "maya-nemochonk"
+            cuda_exe.write_bytes(b"#!/bin/sh\n")
+            hip_exe.write_bytes(b"#!/bin/sh\n")
+            tok = root / "tok"
+            tok.mkdir()
+            (tok / "chat_template.jinja").write_text("", encoding="utf-8")
+            gguf = root / "NemoChonk-Maya-L.gguf"
+            gguf.write_bytes(b"GGUF")
+
+            for lead_be, exe_path, partner_dir in (("cuda", cuda_exe, "build-hip"), ("hip", hip_exe, "build-cuda")):
+                cfg = {
+                    "exe": str(exe_path),
+                    "backend": lead_be,
+                    "gpu": [0],
+                    "args": ["--serve", "--model", str(gguf)],
+                    "installer": {"family": "nemochonk", "nemochonk_quant": "maya-l"},
+                }
+                self.assertEqual(maya.mixed_family(cfg), "nemochonk")
+                warns = []
+                with mock.patch.object(maya, "ok", lambda *a: None), \
+                     mock.patch.object(maya, "warn", lambda m: warns.append(m)), \
+                     mock.patch.object(maya, "say", lambda *a: None):
+                    # Explicit on works for BOTH CUDA and HIP leads (never rejected by HIP-only setter)
+                    maya.set_mixed_gpus(cfg, "on")
+                    self.assertIs(cfg.get("mixed_gpus"), True)
+                    self.assertEqual(warns, [], f"unexpected warn for {lead_be} lead with partner built: {warns}")
+                    # Explicit off writes mixed_gpus=False and disables MG.config_of even when both builds exist
+                    maya.set_mixed_gpus(cfg, "off")
+                    self.assertIs(cfg.get("mixed_gpus"), False)
+
+                # With mixed_gpus=False, server MG.config_of must return None (single selected engine only)
+                with mock.patch.object(MG, "windows", return_value=False), \
+                     mock.patch.object(MG, "nvidia_listed", return_value=True), \
+                     mock.patch.object(MG, "amd_listed", return_value=True):
+                    self.assertIsNone(MG.config_of(cfg))
+                    # Re-setup preserves mixed_gpus=False AND helper tuning keys
+                    old_cfg = dict(cfg, mixed_gpu=1, mixed_helper_experts="cold", mixed_helper_cpus="0,1")
+                    cfg_path = root / f"{maya.Q.config_stem('nemochonk', 'maya-l')}.json"
+                    cfg_path.write_text(json.dumps(old_cfg), encoding="utf-8")
+                    pc = {"backend": lead_be, "gpus": [{"index": 0, "vram_gb": 24.0, "arch": 86 if lead_be == "cuda" else "gfx1151"}]}
+                    a_re = SimpleNamespace(port=8080, host=None, api_key=None, env=None, no_vision=True,
+                                           vram_reserve_mib=None, mixed_gpus=None)
+                    with mock.patch.object(maya, "ROOT", root), \
+                         mock.patch.object(maya, "NEMOCHONK_EXE", exe_path), \
+                         mock.patch.object(maya, "nemochonk_engine_flags", return_value={"--model", "--kv", "--max-context"}), \
+                         mock.patch.object(maya, "write_run_script", return_value=root / "run.sh"), \
+                         mock.patch.object(maya, "ok", lambda *a: None), \
+                         mock.patch.object(maya, "step", lambda *a: None):
+                        maya.write_config_nemochonk(a_re, pc, {}, gguf, tok, 32768, "auto", "auto", root, root, None, old_cfg, key="maya-l")
+                    written = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    self.assertIs(written.get("mixed_gpus"), False)
+                    self.assertEqual(written.get("mixed_gpu"), 1)
+                    self.assertEqual(written.get("mixed_helper_experts"), "cold")
+                    self.assertEqual(written.get("mixed_helper_cpus"), "0,1")
+                    # Explicit off stays off in MG.config_of even after setup!
+                    self.assertIsNone(MG.config_of(written))
+
+                    # refresh_mixed_builds skips when mixed_gpus is False, calls mixed_builds when enabled
+                    (root / partner_dir / "MAYA-BUILD.json").write_text(json.dumps({"src": "old"}), encoding="utf-8")
+                    stamp = root / f"build-{lead_be}" / "MAYA-BUILD.json"
+                    stamp.write_text(json.dumps({"archs": ["gfx1151"], "rocm": "/opt/rocm"}), encoding="utf-8")
+                    called = []
+                    with mock.patch.object(maya, "WIN", False), \
+                         mock.patch.object(maya, "ROOT", root), \
+                         mock.patch.object(maya, "STAMP", stamp), \
+                         mock.patch.object(maya, "mixed_builds", lambda a, pc_, ll, tgt, quiet=False: called.append((pc_["backend"], tgt))):
+                        maya.refresh_mixed_builds(written)
+                        self.assertEqual(called, [], "refresh_mixed_builds must skip when mixed_gpus is False")
+                        enabled = dict(written, mixed_gpus=True)
+                        maya.refresh_mixed_builds(enabled)
+                        self.assertEqual(called, [(lead_be, "maya-nemochonk")])
+                    # After refresh_mixed_builds on off config, MG.config_of still selects only the single lead engine
+                    self.assertIsNone(MG.config_of(written))
+
+    def test_nemochonk_stale_partner_refresh_failure_and_off_strings(self):
+        """Failed partner refresh with stale binary present propagates failure for current launch
+        (both lead vendors), skips stale managed binary while preserving saved preference & custom mixed_exe,
+        and recognises string/numeric off values without triggering partner discovery/compilation."""
+        from serve import mixed_gpus as MG
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "build-cuda").mkdir()
+            (root / "build-hip").mkdir()
+            cuda_exe = root / "build-cuda" / "maya-nemochonk"
+            hip_exe = root / "build-hip" / "maya-nemochonk"
+            cuda_exe.write_bytes(b"#!/bin/sh\n")
+            hip_exe.write_bytes(b"#!/bin/sh\n")
+
+            for lead_be, lead_exe, partner_dir in (
+                ("cuda", cuda_exe, "build-hip"),
+                ("hip", hip_exe, "build-cuda"),
+            ):
+                # Stale managed partner binary exists on disk with old src hash
+                (root / partner_dir / "MAYA-BUILD.json").write_text(
+                    json.dumps({"src": "stale-src", "archs": ["gfx1151"] if partner_dir == "build-hip" else [86],
+                                "targets": ["maya-nemochonk"]}),
+                    encoding="utf-8",
+                )
+                stamp = root / f"build-{lead_be}" / "MAYA-BUILD.json"
+                stamp.write_text(
+                    json.dumps({"src": "new-src", "archs": ["gfx1151"] if lead_be == "hip" else [86],
+                                "rocm": "/opt/rocm", "targets": ["maya-nemochonk"]}),
+                    encoding="utf-8",
+                )
+                cfg = {
+                    "exe": str(lead_exe),
+                    "backend": lead_be,
+                    "gpu": [0],
+                    "mixed_gpus": True,
+                    "args": ["--serve", "--model", str(root / "m.gguf")],
+                    "installer": {"family": "nemochonk", "nemochonk_quant": "maya-l"},
+                }
+
+                # 1. String and numeric off values must NOT trigger partner discovery or compilation
+                probed = []
+                for off_val in (False, 0, "0", "off", "false", "OFF", "False", ""):
+                    self.assertTrue(maya.mixed_gpus_is_off(off_val), repr(off_val))
+                    off_cfg = dict(cfg, mixed_gpus=off_val)
+                    with mock.patch.object(maya, "WIN", False), \
+                         mock.patch.object(maya, "ROOT", root), \
+                         mock.patch.object(maya, "STAMP", stamp), \
+                         mock.patch.object(maya.S, "amd_gpus", side_effect=lambda: probed.append("amd") or []), \
+                         mock.patch.object(maya.S, "gpus", side_effect=lambda: probed.append("nv") or []):
+                        self.assertTrue(maya.refresh_mixed_builds(off_cfg))
+                self.assertEqual(probed, [], "off values must not probe partner GPUs during refresh")
+
+                # 2. Failed partner refresh with stale managed binary present returns False (both vendors)
+                warns = []
+                with mock.patch.object(maya, "WIN", False), \
+                     mock.patch.object(maya, "ROOT", root), \
+                     mock.patch.object(maya, "STAMP", stamp), \
+                     mock.patch.object(maya.S, "source_hash", return_value="new-src"), \
+                     mock.patch.object(maya.S, "amd_gpus", return_value=[{"index": 0, "arch": "gfx1151", "name": "Halo", "vram_gb": 192.0}]), \
+                     mock.patch.object(maya.S, "gpus", return_value=[{"index": 0, "arch": 86, "name": "RTX", "vram_gb": 24.0}]), \
+                     mock.patch.object(maya, "hip_clang", return_value=None), \
+                     mock.patch.object(maya, "toolchain_for", return_value=(None, None)), \
+                     mock.patch.object(maya, "warn", lambda m: warns.append(m)), \
+                     mock.patch.object(maya, "say", lambda *a: None):
+                    ok_refresh = maya.refresh_mixed_builds(cfg)
+                    self.assertFalse(ok_refresh, f"stale partner refresh failure must return False for {lead_be} lead")
+                    self.assertTrue(warns, f"expected warning on failed refresh for {lead_be} lead")
+
+                # 3. Custom mixed_exe is preserved and not blocked by managed refresh failure
+                custom_cfg = dict(cfg, mixed_exe="/custom/path/maya-nemochonk")
+                with mock.patch.object(maya, "WIN", False), \
+                     mock.patch.object(maya, "ROOT", root), \
+                     mock.patch.object(maya, "STAMP", stamp):
+                    self.assertTrue(maya.refresh_mixed_builds(custom_cfg))
+
+                # 4. Saved long-term preference stays True on cfg dict (not overwritten) while server skips stale binary
+                self.assertIs(cfg["mixed_gpus"], True)
+                with mock.patch.dict("os.environ", {"MAYA_MIXED_SKIP_MANAGED": "1"}), \
+                     mock.patch.object(MG, "windows", return_value=False), \
+                     mock.patch.object(MG, "nvidia_listed", return_value=True), \
+                     mock.patch.object(MG, "amd_listed", return_value=True):
+                    self.assertIsNone(MG.config_of(cfg))
+                    self.assertIsNone(MG.config_of({k: v for k, v in cfg.items() if k != "mixed_gpus"}))
+
+            # 5. HIP-led NemoChonk build message must not promise first-start speed comparison
+            said = []
+            with mock.patch.object(maya, "WIN", False), \
+                 mock.patch.object(maya, "ROOT", root), \
+                 mock.patch.object(maya, "STAMP", root / "build-hip" / "MAYA-BUILD.json"), \
+                 mock.patch.object(maya.S, "source_hash", return_value="new-src"), \
+                 mock.patch.object(maya.S, "gpus", return_value=[{"index": 0, "arch": 86, "name": "RTX", "vram_gb": 24.0}]), \
+                 mock.patch.object(maya, "toolchain_for", return_value=(None, None)), \
+                 mock.patch.object(maya, "say", lambda m="": said.append(str(m))), \
+                 mock.patch.object(maya, "warn", lambda *a: None):
+                res = maya.mixed_builds(None, {"backend": "hip", "gpus": [{"index": 0}]}, root, "maya-nemochonk")
+            self.assertFalse(res)
+            joined = "\n".join(said)
+            self.assertIn("NemoChonk", joined)
+            self.assertNotIn("first start measures", joined)
+
+            # 6. server_command() propagates MAYA_MIXED_SKIP_MANAGED=1 into launched server env on failed refresh
+            #    while preserving mixed_gpus=True in the saved config on disk (both vendors)
+            tok_dir = root / "tok"
+            tok_dir.mkdir(exist_ok=True)
+            (tok_dir / "vocab.json").write_text("{}", encoding="utf-8")
+            (tok_dir / "chat_template.jinja").write_text("", encoding="utf-8")
+            (root / "m.gguf").write_bytes(b"GGUF")
+            for lead_be, lead_exe in (("cuda", cuda_exe), ("hip", hip_exe)):
+                cfg_p = root / f"maya-nemochonk-{lead_be}.json"
+                saved_cfg = {
+                    "exe": str(lead_exe),
+                    "backend": lead_be,
+                    "gpu": [0],
+                    "mixed_gpus": True,
+                    "tokenizer": str(tok_dir),
+                    "chat_template": str(tok_dir / "chat_template.jinja"),
+                    "args": ["--serve", "--model", str(root / "m.gguf")],
+                    "installer": {"family": "nemochonk", "nemochonk_quant": "maya-l"},
+                }
+                cfg_p.write_text(json.dumps(saved_cfg), encoding="utf-8")
+                a_start = SimpleNamespace(port=8080, host="127.0.0.1", api_key=None, gpus=None, gpu=None,
+                                          no_start=False, yes=True)
+                with mock.patch.object(maya, "ROOT", root), \
+                     mock.patch.object(maya, "refresh_engine", lambda c: None), \
+                     mock.patch.object(maya, "refresh_mixed_builds", return_value=False), \
+                     mock.patch.object(maya, "unattended_start", return_value="yes"), \
+                     mock.patch.object(maya, "skip_start_calibrations", lambda *a: None), \
+                     mock.patch.object(maya, "add_profile", return_value=False), \
+                     mock.patch.object(maya, "stale_tuning", return_value=None), \
+                     mock.patch.object(maya.S, "UI", object()), \
+                     mock.patch.object(maya.S, "amd_gpus", return_value=[]), \
+                     mock.patch.object(maya.S, "gpus", return_value=[]):
+                    _cmd, launch_env, _info = maya.server_command(cfg_p, a_start)
+                self.assertEqual(launch_env.get("MAYA_MIXED_SKIP_MANAGED"), "1")
+                self.assertIs(json.loads(cfg_p.read_text(encoding="utf-8"))["mixed_gpus"], True)
+
+    def test_nemochonk_stale_partner_survives_failed_discovery_end_to_end(self):
+        """Empty, raising, and unrecognised partner GPU discovery on both leads must still check
+        an existing managed partner binary's source/target stamp, propagate the real server_command env
+        with MAYA_MIXED_SKIP_MANAGED=1 into serve/mixed_gpus selection, and skip the stale binary for both
+        explicit-on and auto selection even when the server's independent probe succeeds."""
+        from serve import mixed_gpus as MG
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "build-cuda").mkdir()
+            (root / "build-hip").mkdir()
+            cuda_exe = root / "build-cuda" / "maya-nemochonk"
+            hip_exe = root / "build-hip" / "maya-nemochonk"
+            cuda_exe.write_bytes(b"#!/bin/sh\n")
+            hip_exe.write_bytes(b"#!/bin/sh\n")
+            tok_dir = root / "tok"
+            tok_dir.mkdir()
+            (tok_dir / "vocab.json").write_text("{}", encoding="utf-8")
+            (tok_dir / "chat_template.jinja").write_text("", encoding="utf-8")
+            (root / "m.gguf").write_bytes(b"GGUF")
+
+            for lead_be, lead_exe, partner_dir in (
+                ("cuda", cuda_exe, "build-hip"),
+                ("hip", hip_exe, "build-cuda"),
+            ):
+                stamp = root / f"build-{lead_be}" / "MAYA-BUILD.json"
+                stamp.write_text(
+                    json.dumps({"src": "new-src", "archs": ["gfx1151"] if lead_be == "hip" else [86],
+                                "rocm": "/opt/rocm", "targets": ["maya-nemochonk"]}),
+                    encoding="utf-8",
+                )
+                partner_stamp = root / partner_dir / "MAYA-BUILD.json"
+                partner_stamp.write_text(
+                    json.dumps({"src": "stale-src", "archs": ["gfx1151"] if partner_dir == "build-hip" else [86],
+                                "targets": ["maya-nemochonk"]}),
+                    encoding="utf-8",
+                )
+                discovery_modes = (
+                    ("empty", lambda: []),
+                    ("raising", mock.Mock(side_effect=RuntimeError("probe failed"))),
+                    ("unrecognised", lambda _be=lead_be: (
+                        [{"index": 0, "arch": "gfx9999", "name": "UnknownAMD", "vram_gb": 16.0}]
+                        if _be == "cuda"
+                        else [{"index": 0, "arch": 35, "name": "OldKepler", "vram_gb": 8.0}]
+                    )),
+                )
+                for mode_name, disc_fn in discovery_modes:
+                    for cfg_mode, mixed_val in (("explicit_on", True), ("auto", None)):
+                        cfg_p = root / f"maya-nc-{lead_be}-{mode_name}-{cfg_mode}.json"
+                        saved_cfg = {
+                            "exe": str(lead_exe),
+                            "backend": lead_be,
+                            "gpu": [0],
+                            "tokenizer": str(tok_dir),
+                            "chat_template": str(tok_dir / "chat_template.jinja"),
+                            "args": ["--serve", "--model", str(root / "m.gguf")],
+                            "installer": {"family": "nemochonk", "nemochonk_quant": "maya-l"},
+                        }
+                        if mixed_val is not None:
+                            saved_cfg["mixed_gpus"] = mixed_val
+                        cfg_p.write_text(json.dumps(saved_cfg), encoding="utf-8")
+                        a_start = SimpleNamespace(port=8080, host="127.0.0.1", api_key=None, gpus=None, gpu=None,
+                                                  no_start=False, yes=True)
+                        # Run REAL refresh_mixed_builds -> REAL mixed_builds via server_command (no mocking refresh!)
+                        with mock.patch.object(maya, "WIN", False), \
+                             mock.patch.object(maya, "ROOT", root), \
+                             mock.patch.object(maya, "STAMP", stamp), \
+                             mock.patch.object(maya, "refresh_engine", lambda c: None), \
+                             mock.patch.object(maya, "unattended_start", return_value="yes"), \
+                             mock.patch.object(maya, "skip_start_calibrations", lambda *a: None), \
+                             mock.patch.object(maya, "add_profile", return_value=False), \
+                             mock.patch.object(maya, "stale_tuning", return_value=None), \
+                             mock.patch.object(maya, "warn", lambda *a: None), \
+                             mock.patch.object(maya, "say", lambda *a: None), \
+                             mock.patch.object(maya.S, "UI", None), \
+                             mock.patch.object(maya.S, "source_hash", return_value="new-src"), \
+                             mock.patch.object(maya.S, "amd_gpus", side_effect=disc_fn if lead_be == "cuda" else (lambda: [])), \
+                             mock.patch.object(maya.S, "gpus", side_effect=disc_fn if lead_be == "hip" else (lambda: [])):
+                            _cmd, launch_env, _info = maya.server_command(cfg_p, a_start)
+
+                        self.assertEqual(
+                            launch_env.get("MAYA_MIXED_SKIP_MANAGED"), "1",
+                            f"{lead_be}/{mode_name}/{cfg_mode}: stale binary must set MAYA_MIXED_SKIP_MANAGED=1",
+                        )
+                        # Feed REAL launch_env into serve/mixed_gpus selection with old binary present &
+                        # server's simpler independent probe succeeding!
+                        with mock.patch.dict("os.environ", launch_env, clear=True), \
+                             mock.patch.object(MG, "windows", return_value=False), \
+                             mock.patch.object(MG, "AUTO", True), \
+                             mock.patch.object(MG, "nvidia_listed", return_value=True), \
+                             mock.patch.object(MG, "amd_listed", return_value=True):
+                            self.assertFalse(MG.auto_found(saved_cfg))
+                            self.assertIsNone(
+                                MG.config_of(saved_cfg),
+                                f"{lead_be}/{mode_name}/{cfg_mode}: server must skip stale managed partner",
+                            )
+                            # Custom mixed_exe must still be honoured
+                            custom = dict(saved_cfg, mixed_gpus=True, mixed_exe="/custom/bin/maya-nemochonk")
+                            got_custom = MG.config_of(custom)
+                            self.assertIsNotNone(got_custom)
+                            self.assertEqual(got_custom["exe"], "/custom/bin/maya-nemochonk")
+
+                        # Saved long-term preference on disk must remain untouched
+                        disk_cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+                        self.assertEqual(disk_cfg.get("mixed_gpus"), mixed_val)
+
+                # Fresh managed partner stamp with failed discovery does NOT set skip flag
+                partner_stamp.write_text(
+                    json.dumps({"src": "new-src", "archs": ["gfx1151"] if partner_dir == "build-hip" else [86],
+                                "targets": ["maya-nemochonk"]}),
+                    encoding="utf-8",
+                )
+                fresh_cfg = {
+                    "exe": str(lead_exe),
+                    "backend": lead_be,
+                    "gpu": [0],
+                    "mixed_gpus": True,
+                    "args": ["--serve", "--model", str(root / "m.gguf")],
+                    "installer": {"family": "nemochonk", "nemochonk_quant": "maya-l"},
+                }
+                with mock.patch.object(maya, "WIN", False), \
+                     mock.patch.object(maya, "ROOT", root), \
+                     mock.patch.object(maya, "STAMP", stamp), \
+                     mock.patch.object(maya.S, "source_hash", return_value="new-src"), \
+                     mock.patch.object(maya.S, "amd_gpus", side_effect=RuntimeError("probe failed")), \
+                     mock.patch.object(maya.S, "gpus", side_effect=RuntimeError("probe failed")):
+                    self.assertTrue(maya.refresh_mixed_builds(fresh_cfg))
 
 
 if __name__ == "__main__":

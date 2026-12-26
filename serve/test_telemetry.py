@@ -316,6 +316,32 @@ class Sampler(unittest.TestCase):
         self.assertIsNone(s["gpus"][1]["power"])
         json.dumps(t.snapshot())
 
+    def test_hip_helper_card_beside_mixed_extra_amd(self):
+        # (the fork's "hip:N" helper card and upstream's mixed-vendor extra_amd naming the same AMD card: one card,
+        #  and the next numbered index skips the "hip:N" one instead of failing on int("hip:0"))
+        r = reader()
+        self.addCleanup(r._stop)
+        fake = mock.Mock()
+        fake.ok.return_value = True
+        fake.name.return_value = "AMD Radeon PRO W7800"
+        fake.pci.return_value = "0000:0a:00.0"
+        fake.read.return_value = {"util": 10, "mem_used": 32 << 30, "mem_total": 48 << 30}
+        with mock.patch.object(T, "amd_card", return_value=fake):
+            t = T.Telemetry(gpu_index=0, helper_amd_index=0, extra_amd=[0], reader=r, start=False)
+            s = t.sample()
+        self.assertEqual([g["index"] for g in s["gpus"]], [0, "hip:0"])
+        self.assertEqual(t.idx, [0])
+        other = mock.Mock()   # a second AMD card: numbered after the NVIDIA one
+        other.ok.return_value = True
+        other.name.return_value = "AMD Radeon RX 7900 XTX"
+        other.pci.return_value = "0000:0b:00.0"
+        other.read.return_value = {"util": 0, "mem_used": 1 << 30, "mem_total": 24 << 30}
+        with mock.patch.object(T, "amd_card", side_effect=lambda i: fake if int(i) == 0 else other):
+            t = T.Telemetry(gpu_index=0, helper_amd_index=0, extra_amd=[1], reader=r, start=False)
+            s = t.sample()
+        self.assertEqual([c[0] for c in t.cards], [0, "hip:0", 1])
+        self.assertEqual([g["index"] for g in s["gpus"]], [0, "hip:0", 1])
+
     def test_sample_through_the_reader(self):
         r = reader(crash=["nvmlDeviceGetCurrPcieLinkGeneration"])
         self.addCleanup(r._stop)

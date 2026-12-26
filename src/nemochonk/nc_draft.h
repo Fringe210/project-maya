@@ -57,6 +57,7 @@
 #include "nc_backend.h"
 #include "nc_sampler.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -90,6 +91,9 @@ struct draft_params {
     bool    min_p_explicit      = false;
     bool    lookup_min_explicit = false;
     bool    adaptive            = true;
+    // Opt-in progressive sampled MTP confidence schedule (MAYA_NC_DRAFT_PROG_CONF=1): off by default,
+    // and never overrides explicit min_p or repeatable mode.
+    bool    progressive_conf    = false;
 
     bool on() const { return window > 1 && (mtp || lookup); }
 };
@@ -115,9 +119,26 @@ struct draft_query {
     // A request with a sample (temperature above 0): the drafter draws each draft from the head's own row through
     // this sampler (a copy of the request's, so the same settings and history; its distribution is the draft's q)
     // instead of proposing the head's top token, and draws from this generator. Null: a point-mass draft.
-    sampler * q_smp = nullptr;
-    rng256 *  rng   = nullptr;
+    sampler * q_smp            = nullptr;
+    rng256 *  rng              = nullptr;
+    bool      progressive_conf = false;  // opt-in step-dependent sampled MTP confidence schedule
 };
+
+// Effective per-step confidence threshold for sampled MTP drafting.
+// Honours p_min verbatim unless progressive_conf is explicitly opted in (step 0 capped at 0.22,
+// step 1 unchanged, step >= 2 floored at 0.65).
+static inline float sampled_mtp_step_min_p(int32_t step, float p_min, bool progressive_conf) {
+    if (!progressive_conf) {
+        return p_min;
+    }
+    if (step == 0) {
+        return std::min(p_min, 0.22f);
+    }
+    if (step == 1) {
+        return p_min;
+    }
+    return std::max(p_min, 0.65f);
+}
 
 struct draft_proposal {
     std::vector<int32_t> tokens;
@@ -194,6 +215,8 @@ class lookup_drafter final : public drafter {
     void         begin(const int32_t * prompt, size_t n) override;
     void         wrote(int32_t tok) override;
     void         propose(const draft_query & q, draft_proposal & out) override;
+    void         propose_after(const int32_t * tail, size_t n_tail, int32_t n_max,
+                               std::vector<int32_t> & ext, int32_t & match_len) const;
 
     int32_t last_match() const { return match_; }  // the suffix length the last proposal matched (0: none)
 
@@ -230,6 +253,9 @@ class draft_policy {
     static constexpr int kOddsBins = 10;
 
     draft_policy();
+
+    void set_repeatable(bool on);
+    bool repeatable() const { return repeatable_; }
 
     void set_context(int64_t pos);
 
@@ -270,8 +296,9 @@ class draft_policy {
     bool       unsure(int rows) const;
     double     sample_cap(int rows) const;
 
-    int    band_   = 0;
-    double rounds_ = 0.0;
+    int    band_       = 0;
+    double rounds_     = 0.0;
+    bool   repeatable_ = false;
 
     // Per context band: verify_ms(T) EMA, observation weight, and last-measured round.
     double cost_[kBands][kMaxT + 1]   = {};
@@ -338,6 +365,7 @@ struct decode_setup {
     size_t                 n_prompt = 0;
     int64_t                max_new  = 1;
     int64_t                think_budget = -1;   // -1: none
+    int32_t                think_open   = -1;   // -1: open at start when think_end >= 0; >= 0: opens on this id
     int32_t                think_end    = -1;   // -1: none
     int32_t                think_also   = -1;   // another id that ends the reasoning (-1: none)
     bool                   want_lp      = false;
@@ -390,6 +418,19 @@ class spec_decoder {
     const plan & prepare();
     void         finish(const std::vector<float> & rows);
     void         round();
+    // Optional per-round draft cap for multi-slot scheduling (-1: uncapped; ignored when window_explicit).
+    void         set_round_cap(int32_t max_drafts) { round_cap_ = max_drafts; }
+    // several conversations (--parallel): run_planned() is round()'s second half (the append of the plan
+    // prepare() made, then its finish); set_no_draft(true) makes the following prepare()s propose no drafts (a plain
+    // one-token step the caller may batch with other conversations'); add_verify_ms() counts a batched step's time.
+    void         run_planned();
+    void         set_no_draft(bool v) { no_draft_ = v; }
+    // what run_planned() would ask the backend for on a plain one-token plan: true and the sampler's
+    // top_k / top_p / min_p when it takes the compact nucleus path; finish_batched() then takes the batched step's
+    // summary when the backend gave one, else the row, exactly as run_planned() does.
+    bool         nucleus_request(int32_t & top_k, float & top_p, float & min_p) const;
+    void         finish_batched(const std::vector<float> & rows, const std::vector<top_nucleus> & nucs);
+    void         add_verify_ms(double ms) { st_.verify_ms += ms; }
 
     // After the last round, also after a halt: brings the sequence to the prompt and everything written but the
     // last token, and frees the restore point. Not after an exception: abandon() then frees what it can.
@@ -432,15 +473,19 @@ class spec_decoder {
     uint32_t     n_vocab_    = 0;
     int32_t      eff_window_ = 1;
     bool         adaptive_   = false;
+    bool         no_draft_   = false;
     draft_policy   local_pol_;
     draft_policy * pol_      = nullptr;
 
     bool         done_   = false;
     const char * finish_ = "cancel";
     int          halt_   = 0;
-    int64_t      n_gen_  = 0;
-    bool         think_open_ = false;
-    int32_t      pending_    = -1;
+    int64_t      n_gen_        = 0;
+    bool         think_open_   = false;
+    bool         think_closed_ = false;
+    int64_t      think_n_      = 0;
+    int32_t      round_cap_    = -1;
+    int32_t      pending_      = -1;
     int32_t      last_tok_   = -1;
 
     std::vector<int32_t> hist_;   // the prompt and everything written
