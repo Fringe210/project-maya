@@ -74,6 +74,13 @@
   answers at 170-235 tok/s, thinking at 163-180 tok/s, 302 new prompt tokens in 146 ms; MTP drafts 68-77% kept.
   `bench/results/merge-v1.2.31-2026-12-19/CONFRONTO.md`.
 
+- `--parallel N` on this PC (v1.2.42, 2026-12-26, 512K a conversation): the total stays ~160-167 tok/s and is split
+  between the conversations - on one GPU `maya-nemochonk` runs them one after another (its batched decode steps,
+  `MAYA_NC_BATCH` / `MAYA_NC_STEP_BATCH`, need tensor parallel over 2+ identical GPUs; MTP rounds are per
+  conversation). KV `auto` (F16) at 512K is 6.04 GB a slot: 6 slots keep every expert in VRAM, 8 push 2910 experts
+  to RAM (-30%). `--kv q8` is 3.21 GB a slot: 8 x 512K fit with ~13 GB free. The production profile is unchanged
+  (1M, one slot). `bench/results/mistral-parallel-2026-12-26/RISULTATI.md`.
+
 ## Branch merges and conflicts
 
 1. Read each conflict block **in full**, without truncated previews, plus 15 lines of context before and after in

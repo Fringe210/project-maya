@@ -1,0 +1,60 @@
+{
+ "exe": "E:\\project-maya\\build\\maya-nemochonk.exe",
+ "backend": "cuda",
+ "gpu": [
+  0
+ ],
+ "args": [
+  "--serve",
+  "--backend",
+  "cuda",
+  "--model",
+  "F:\\model\\NemoChonk-Nano-95B-A7B-Preview\\Maya-L\\NemoChonk-Nano-95B-A7B-Preview-Maya-L-MXFP4-00001-of-00002.gguf",
+  "--max-context",
+  "524288",
+  "--kv",
+  "q8",
+  "--drafting",
+  "auto",
+  "--mmproj",
+  "F:\\model\\NemoChonk-Nano-95B-A7B-Preview\\vision\\mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+  "--ablate",
+  "F:\\model\\refusal-directions\\NemoChonk-Nano-95B-A7B-Preview-refusal-direction.gguf",
+  "--ablate-default",
+  "off",
+  "--parallel",
+  "8"
+ ],
+ "cwd": "E:\\project-maya",
+ "tokenizer": "F:\\model\\NemoChonk-Nano-95B-A7B-Preview\\maya-nemochonk\\tokenizer",
+ "chat_template": "F:\\model\\NemoChonk-Nano-95B-A7B-Preview\\maya-nemochonk\\tokenizer\\chat_template.jinja",
+ "model_name": "nemochonk-nano-95b",
+ "port": 8080,
+ "sampling": {
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "min_p": 0.005
+ },
+ "reasoning_effort": "high",
+ "lib_dirs": [
+  "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.2\\bin",
+  "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.2\\bin\\x64"
+ ],
+ "log": "E:\\project-maya\\bench\\results\\mistral-parallel-2026-12-26\\p8-512k-q8\\engine.log",
+ "installer": {
+  "family": "nemochonk",
+  "quant": "NemoChonk-Nano-95B-A7B-Preview-Maya-L",
+  "nemochonk_quant": "maya-l",
+  "mtp": "builtin",
+  "drafting": "auto",
+  "models_dir": "F:\\model",
+  "model_dir": "F:\\model\\NemoChonk-Nano-95B-A7B-Preview",
+  "written": "2026-12-19 15:56",
+  "ablate": "loaded"
+ },
+ "ablate": {
+  "file": "F:\\model\\refusal-directions\\NemoChonk-Nano-95B-A7B-Preview-refusal-direction.gguf",
+  "model": "NemoChonk-Nano-95B-A7B-Preview",
+  "fitted_on": "Maya-L"
+ }
+}

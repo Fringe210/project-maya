@@ -1,0 +1,4 @@
+[p6-512k] ready=True after 167 s
+[p6-512k] solo: 155.9 t/s []
+[p6-512k] 6 at once: 2400 tokens in 14.33 s = 167.5 t/s total; each [32.0, 29.1, 29.0, 35.7, 29.6, 30.1] errors 0
+[p6-512k] stopped

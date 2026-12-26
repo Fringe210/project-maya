@@ -1,0 +1,4 @@
+[p8-512k-q8] ready=True after 169 s
+[p8-512k-q8] solo: 167.2 t/s []
+[p8-512k-q8] 8 at once: 3195 tokens in 19.83 s = 161.1 t/s total; each [22.7, 20.8, 21.6, 22.3, 21.1, 22.1, 21.3, 23.2] errors 0
+[p8-512k-q8] stopped
