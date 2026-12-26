@@ -535,6 +535,64 @@ std::vector<GlmExpertHelper::Swap> GlmExpertHelper::swaps(const std::vector<uint
 }
 
 void GlmExpertHelper::forget_host_backing(){for(auto& s:slots_)s.host=nullptr;}
+bool GlmExpertHelper::hip_prefill_available() const {
+    return hip_ && hip_->h && hip_->prefill_supported && hip_->prefill;
+}
+
+bool GlmExpertHelper::hip_prefill_q8_available() const {
+    return hip_prefill_available() && hip_->prefill_q8;
+}
+
+bool GlmExpertHelper::hip_prefill_supported(int gu_type, int down_type) const {
+    return hip_prefill_available() && hip_->prefill_supported(hip_->h, gu_type, down_type) == 1;
+}
+
+bool GlmExpertHelper::hip_prefill_rows(int gu_type, int down_type, size_t down_off, float limit, int groups,
+                                       const int* keys, const int* bounds, int rows, const float* x, float* out,
+                                       std::string& err) {
+    return submit_hip_prefill(hip_ ? hip_->prefill : nullptr, gu_type, down_type, down_off, limit, groups,
+                              keys, bounds, rows, x, out, err);
+}
+
+bool GlmExpertHelper::hip_prefill_q8_rows(int gu_type, int down_type, size_t down_off, float limit, int groups,
+                                          const int* keys, const int* bounds, int rows, const void* xq, float* out,
+                                          std::string& err) {
+    return submit_hip_prefill(hip_ ? hip_->prefill_q8 : nullptr, gu_type, down_type, down_off, limit, groups,
+                              keys, bounds, rows, xq, out, err);
+}
+
+template<class Input, class Submit>
+bool GlmExpertHelper::submit_hip_prefill(Submit submit, int gu_type, int down_type, size_t down_off, float limit,
+                                         int groups, const int* keys, const int* bounds, int rows, const Input* x,
+                                         float* out, std::string& err) {
+    if (!submit || !hip_prefill_available() || !hip_enabled()) {
+        err = "GLM HIP: distributed prefill unavailable";
+        return false;
+    }
+    if (rows <= 0 || rows > GLMH_PREFILL_MAX_ROWS || groups <= 0 || groups > rows || !keys || !bounds || !x || !out ||
+        bounds[0] != 0 || bounds[groups] != rows) {
+        err = "GLM HIP: invalid distributed prefill batch";
+        return false;
+    }
+    std::lock_guard<std::mutex> guard(hip_->upload_mu);
+    for (int i = 0; i < groups; ++i) {
+        if (bounds[i] >= bounds[i + 1] || keys[i] < 0 || (size_t) keys[i] >= owned_.size() || !owns(keys[i])) {
+            err = "GLM HIP: invalid expert group in distributed prefill";
+            return false;
+        }
+    }
+    if (hip_test_fail_.exchange(false)) {
+        err = "injected HIP helper failure during distributed prefill";
+        return false;
+    }
+    char why[512]{};
+    if (submit(hip_->h, gu_type, down_type, down_off, limit, groups, keys, bounds, rows, x, out, why, sizeof why) != 0) {
+        err = why[0] ? why : "GLM HIP: distributed prefill failed";
+        return false;
+    }
+    return true;
+}
+
 bool GlmExpertHelper::read_hip_bytes(int key,size_t off,size_t bytes,void* out,std::string& err){
  if(!hip_||!hip_->read_bytes){err="GLM HIP helper cannot read back GPU-resident experts";return false;}
  std::lock_guard<std::mutex> lk(hip_->upload_mu);char why[512]{};

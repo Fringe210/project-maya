@@ -57,6 +57,8 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <future>
+#include <set>
 #include <map>
 #include <memory>
 #include <string>
@@ -781,7 +783,77 @@ void x3_expert_rows(void* blas, cudaStream_t s, uint16_t* w16, int64_t w16_elems
 }
 }  // namespace glmpf
 
+// The CUDA scatter supplies exactly the token indices used by native MMQ.
+__global__ void hip_prompt_gather(const float* x, const int* tokens, int rows, int dim, float* dst) {
+    for (int r = blockIdx.x; r < rows; r += gridDim.x) {
+        const float* src = x + size_t(tokens[r]) * dim;
+        for (int c = threadIdx.x; c < dim; c += blockDim.x) dst[size_t(r) * dim + c] = src[c];
+    }
+}
+
+struct HipPromptBuffers {
+    static constexpr int capacity = 2048;
+    float *input = nullptr, *mapped = nullptr, *output = nullptr;
+    int32_t* token_ids = nullptr;
+    void *xq = nullptr, *host_xq = nullptr;
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ready = nullptr;
+    ~HipPromptBuffers() {
+        if (stream) cudaStreamSynchronize(stream);
+        if (ready) cudaEventSynchronize(ready);
+        if (host_xq) cudaFreeHost(host_xq);
+        if (xq) cudaFree(xq);
+        if (token_ids) cudaFree(token_ids);
+        if (output) cudaFreeHost(output);
+        if (input) cudaFreeHost(input);
+        if (ready) cudaEventDestroy(ready);
+        if (stream) cudaStreamDestroy(stream);
+    }
+    bool open(int dim, size_t q8_row_bytes, std::string& err) {
+        const size_t bytes = size_t(capacity) * dim * sizeof(float);
+        const auto ck = [&](cudaError_t c) { return glmfast::cuda_ok(c, "GLM HIP prefill allocation", err); };
+        if (q8_row_bytes) {
+            // MMQ can overread its last tile. Only the populated blocks cross PCIe.
+            if ((!token_ids && !ck(cudaMalloc(&token_ids, size_t(capacity) * sizeof(*token_ids)))) ||
+                (!xq && !ck(cudaMalloc(&xq, mmq::q8_bytes(capacity, dim)))) ||
+                (!host_xq && !ck(cudaHostAlloc(&host_xq, size_t(capacity) * q8_row_bytes, cudaHostAllocDefault))))
+                return false;
+        } else {
+            if ((!input && !ck(cudaHostAlloc(&input, bytes, cudaHostAllocMapped))) ||
+                (!mapped && !ck(cudaHostGetDevicePointer(reinterpret_cast<void**>(&mapped), input, 0)))) return false;
+        }
+        return (output || ck(cudaHostAlloc(&output, bytes, cudaHostAllocDefault))) &&
+               (stream || ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking))) &&
+               (ready || ck(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming)));
+    }
+};
+
+struct HipPromptTile {
+    struct Span { int first, count; };
+    std::vector<int> keys, bounds{0};
+    std::vector<Span> spans;
+    void add(int key, int first, int rows) {
+        keys.push_back(key);
+        bounds.push_back(bounds.back() + rows);
+        if (!spans.empty() && spans.back().first + spans.back().count == first) spans.back().count += rows;
+        else spans.push_back({first, rows});
+    }
+    // In full parity modes, verify the exact global source rows gathered for
+    // this expert against the CUDA output rows about to be replaced.
+    bool matches(int at, int key, int first, int n) const {
+        if (n <= 0 || at < 0 || at + n > bounds.back()) return false;
+        const size_t group = size_t(std::upper_bound(bounds.begin(), bounds.end(), at) - bounds.begin() - 1);
+        if (keys[group] != key || at + n > bounds[group + 1]) return false;
+        for (const auto& span : spans) {
+            if (at < span.count) return at + n <= span.count && span.first + at == first;
+            at -= span.count;
+        }
+        return false;
+    }
+};
+
 struct Glm5Model::PrefillState {
+    HipPromptBuffers hip_prompt;
     int T = 0;                       // tokens per chunk
     // --prefill: the chunk and its prestage slots for a lend cap (% of the pool's slots), the cap it was sized with,
     // whether the measured pinned share may still lower it (prefill_settle), and how it reads in the log
@@ -2635,6 +2707,34 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                          cudaGetErrorString(stale));
     }
 
+    // GLM-DSA requires an additional clamp after MMQ activation quantization.
+    const bool hip_prefill = g.arch != GlmArch::GlmDsa && F->hip_vram_ready && F->helper.hip_enabled() &&
+                             maya::platform::env_switch("MAYA_GLM_HIP_PREFILL");
+    if (hip_prefill && !F->helper.hip_prefill_available()) {
+        err = "GLM HIP prefill requested but the loaded helper has no batched prefill ABI";
+        return false;
+    }
+    const bool hip_q8 = hip_prefill && maya::platform::env_switch("MAYA_GLM_HIP_PREFILL_Q8");
+    const size_t q8_row_bytes = hip_q8 ? size_t(E / 128) * mmq::q8_block_bytes() : 0;
+    if (hip_q8 && (!F->helper.hip_prefill_q8_available() || !mmq::built() || E <= 0 ||
+                   E % 512 != 0 || mmq::q8_block_bytes() != 144)) {
+        err = "GLM HIP compact prefill needs the Q8 helper ABI and matching 512-aligned MMQ activations";
+        return false;
+    }
+    const char* max_rows_env = getenv("MAYA_GLM_HIP_PREFILL_MAX_ROWS");
+    const int hip_max_rows = max_rows_env ? std::max(0, std::atoi(max_rows_env)) : 0;
+    const char* check_env = getenv("MAYA_GLM_HIP_PREFILL_CHECK");
+    const bool hip_check = hip_prefill && maya::platform::env_switch("MAYA_GLM_HIP_PREFILL_CHECK");
+    // 1 samples one row per type pair; 2 shadows every offloaded row; 3 also
+    // shadows every row but leaves the native result in the CUDA output window.
+    const int hip_check_mode = !hip_check ? 0 : check_env && !std::strcmp(check_env, "3") ? 3 :
+                                                check_env && !std::strcmp(check_env, "2") ? 2 : 1;
+    const bool hip_check_all = hip_check_mode >= 2;
+    const bool hip_keep_native = hip_check_mode == 3;
+    std::vector<float> hip_reference_rows;   // debug only; bounded by one tile
+    std::set<std::pair<int, int>> hip_checked_types;
+    uint64_t hip_rows = 0, hip_experts = 0, hip_metadata = 0, hip_avoided = 0, hip_reference = 0;
+    uint64_t hip_reference_row_bytes = 0;
     // the first GEMM a device fails, in full: its arguments, where A/B/C sit in the lent region, the layout's
     // numbers and the card's free VRAM.  A cuBLAS refusal leaves no CUDA error behind when it never launched the
     // kernel, so blas_ck's status alone could not say which of the two it was - this is what found that one
@@ -4107,6 +4207,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             int e;
             const uint8_t* ram;   // the RAM tier slot (or, dev, its VRAM slot), or null: disk
             bool dev;
+            bool hip = false, check = false;
         };
         std::vector<Staged> staged;
         int nb = 0;   // h_bounds fill
@@ -4306,6 +4407,19 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 (!x.dev && x.ram != nullptr && F->helper.in_tier(x.ram, Ly.blob) ? hlp_set : rest).push_back(x);
             staged.swap(rest);
         }
+        // Keep the CUDA plan's expert order, global row indices and output windows.
+        if (hip_prefill && !Ly.exl3 && F->helper.hip_prefill_supported(Ly.gu_type, Ly.d_type)) {
+            for (auto& st : staged) {
+                if (st.ram || st.dev || !F->helper.owns(il * NE + st.e) ||
+                    (hip_max_rows && S->h_counts[st.e] > hip_max_rows)) continue;
+                st.hip = true;
+                st.check = hip_check_all || (hip_check && hip_checked_types.emplace(Ly.gu_type, Ly.d_type).second);
+                hip_rows += S->h_counts[st.e];
+                ++hip_experts;
+                if (st.check) hip_reference += Ly.blob;
+                else hip_avoided += Ly.blob;
+            }
+        }
         if (glmfast::dt_on()) {   // the plan: which lane computes which expert
             std::vector<int> pl;
             for (int i = 0; i < n_light; ++i) pl.push_back(h_light[3 * i]);
@@ -4377,6 +4491,92 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         if (n_light > 0)
             cudaMemcpyAsync(M.bounds + kLightOff, h_light, (size_t) 3 * n_light * sizeof(int), cudaMemcpyHostToDevice, s);
         gb::expert_scatter(M.ids, M.rank, M.base, T * K, K, M.row_tok, M.pos, s);
+        // One bounded tile, even for long prompts. Its producer runs while the
+        // primary processes resident experts. A stream event protects the pinned
+        // output from reuse until CUDA has consumed the last uploaded slice.
+        std::vector<HipPromptTile> tiles;
+        for (const auto& st : staged) {
+            if (!st.hip) continue;
+            int first = S->h_base[st.e], left = S->h_counts[st.e];
+            while (left) {
+                if (tiles.empty() || tiles.back().bounds.back() == HipPromptBuffers::capacity) tiles.emplace_back();
+                auto& tile = tiles.back();
+                const int n = std::min(left, HipPromptBuffers::capacity - tile.bounds.back());
+                tile.add(il * NE + st.e, first, n);
+                first += n;
+                left -= n;
+            }
+        }
+        auto& hip_buf = S->hip_prompt;
+        size_t tile_index = 0;
+        int tile_read = 0;
+        std::string hip_error;
+        std::future<bool> hip_job;   // joins before tile descriptors and error storage are destroyed
+        struct DrainFailedTile {
+            std::future<bool>& job;
+            HipPromptBuffers& buf;
+            cudaStream_t compute;
+            bool armed = false;
+            ~DrainFailedTile() {
+                if (!armed) return;
+                if (job.valid()) job.wait();
+                if (buf.stream) cudaStreamSynchronize(buf.stream);
+                cudaStreamSynchronize(compute);
+            }
+        } drain{hip_job, hip_buf, s, !tiles.empty()};
+        const auto launch_tile = [&]() -> bool {
+            if (tile_index == tiles.size()) return true;
+            const auto& tile = tiles[tile_index];
+            if (hip_q8 && !mmq::supported(Ly.gu_type)) {
+                err = "GLM HIP compact prefill: unsupported CUDA MMQ gate/up type " + std::to_string(Ly.gu_type);
+                return false;
+            }
+            if (!hip_buf.open(E, q8_row_bytes, err) ||
+                !glmfast::cuda_ok(cudaEventRecord(hip_buf.ready, s), "HIP prefill input fence", err) ||
+                !glmfast::cuda_ok(cudaStreamWaitEvent(hip_buf.stream, hip_buf.ready, 0), "HIP prefill gather fence", err))
+                return false;
+            int dst = 0;
+            for (const auto& span : tile.spans) {
+                if (hip_q8) {
+                    if (!glmfast::cuda_ok(cudaMemcpyAsync(hip_buf.token_ids + dst, M.row_tok + span.first,
+                                size_t(span.count) * sizeof(int32_t), cudaMemcpyDeviceToDevice, hip_buf.stream),
+                                "HIP prefill MMQ token gather", err)) return false;
+                } else {
+                    hip_prompt_gather<<<std::min(span.count, 1024), 256, 0, hip_buf.stream>>>(
+                            S->x, M.row_tok + span.first, span.count, E, hip_buf.mapped + size_t(dst) * E);
+                }
+                dst += span.count;
+            }
+            if (hip_q8) {
+                // Same native MMQ quantizer and exact expert-sorted rows as the
+                // CUDA gate/up. The HIP helper consumes this block-major layout.
+                mmq::quantize(S->x, hip_buf.token_ids, hip_buf.xq, Ly.gu_type, E, E, dst, hip_buf.stream);
+                if (!glmfast::cuda_ok(cudaMemcpyAsync(hip_buf.host_xq, hip_buf.xq, size_t(dst) * q8_row_bytes,
+                                         cudaMemcpyDeviceToHost, hip_buf.stream), "HIP prefill MMQ download", err))
+                    return false;
+            }
+            if (!glmfast::cuda_ok(cudaGetLastError(), "HIP prefill gather launch", err)) return false;
+            hip_metadata += tile.bounds.size() * sizeof(int32_t);   // keys are resolved host-side
+            try {
+                hip_job = std::async(std::launch::async, [&, tile_ptr = &tile] {
+                    if (!glmfast::cuda_ok(cudaSetDevice(dev_), "HIP prefill gather device", hip_error) ||
+                        !glmfast::cuda_ok(cudaStreamSynchronize(hip_buf.stream), "HIP prefill gather", hip_error))
+                        return false;
+                    if (hip_q8)
+                        return F->helper.hip_prefill_q8_rows(Ly.gu_type, Ly.d_type, Ly.down_off, g.swiglu_exp,
+                                  int(tile_ptr->keys.size()), tile_ptr->keys.data(), tile_ptr->bounds.data(),
+                                  tile_ptr->bounds.back(), hip_buf.host_xq, hip_buf.output, hip_error);
+                    return F->helper.hip_prefill_rows(Ly.gu_type, Ly.d_type, Ly.down_off, g.swiglu_exp,
+                               int(tile_ptr->keys.size()), tile_ptr->keys.data(), tile_ptr->bounds.data(),
+                               tile_ptr->bounds.back(), hip_buf.input, hip_buf.output, hip_error);
+                });
+            } catch (const std::system_error& e) {
+                err = std::string("HIP prefill worker: ") + e.what();
+                return false;
+            }
+            return true;
+        };
+        if (!launch_tile()) return false;
         if (cpu_nrows > 0) {
             if (!cpu_bufs(cpu_nrows)) {
                 err = "glm prefill: the CPU experts' host buffers did not allocate";
@@ -4636,7 +4836,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             if (w_hi > w_lo) gb::moe_combine_add(M.OUTP, wb, w_lo, w_hi, M.pos, M.rw, T, K, E, S->ffn, s);
             w_lo = w_hi = 0;
         };
-        const auto place = [&](int a, int n) {   // -> the OUTP row of sorted row a
+        bool reserved = false;
+        const auto place = [&](int a, int n) {
+            if (reserved) return a - wb;   // -> the OUTP row of sorted row a
             if (!(w_hi > w_lo && a == w_hi && a + n <= wb + W)) {
                 flush();
                 wb = a;
@@ -4979,7 +5181,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         // predicted one layer ago, or appended now
         std::vector<int> dlist, gidx;   // staged indices of the disk experts; their reader indices
         for (size_t i = 0; i < staged.size(); ++i)
-            if (staged[i].ram == nullptr) dlist.push_back((int) i);
+            if (staged[i].ram == nullptr && (!staged[i].hip || staged[i].check)) dlist.push_back((int) i);
         int seg_end = dq.n.load();
         if (pred_layer == il) {
             size_t p = 0;
@@ -5000,7 +5202,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             seg_end = dq.n.load();
         }
         pred_layer = -1;
-        if (pred_t > 0 && T >= pred_t && il + 1 < l1_ && F->L[(size_t) il + 1].moe) {
+        if (!hip_prefill && pred_t > 0 && T >= pred_t && il + 1 < l1_ && F->L[(size_t) il + 1].moe) {
             pred_e = disk_only(il + 1);
             pred0 = dq.n.load();
             for (int e : pred_e) dq.push(il + 1, e);
@@ -5079,7 +5281,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         }
         int dk = 0;   // the next disk expert (index into dlist / gidx)
         int n_staged_pcie = 0;   // (the split's balance: the copy stream's time when the host computes experts too)
-        for (const auto& st : staged) n_staged_pcie += st.dev ? 0 : 1;
+        for (const auto& st : staged) n_staged_pcie += !st.dev && (!st.hip || st.check);
         const int ev_base = (int) S->sn;
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             const Group& gr = groups[gi];
@@ -5094,6 +5296,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             const int dk0 = dk;
             for (int j = 0; j < gr.n; ++j) {
                 const Staged& st = staged[(size_t) gr.first + j];
+                if (st.hip && !st.check) continue;
                 if (H != nullptr && (j & 1) && st.ram != nullptr && !st.dev && h_stride >= Ly.blob) {
                     // through the other GPU's link: its gbuf slot (b, j), then peer to peer into ours
                     uint8_t* hst = H->pf_->gbuf + ((size_t) b * PrefillState::GE + (size_t) j) * h_stride;
@@ -5146,12 +5349,137 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 cudaSetDevice(dev_);
                 cudaStreamWaitEvent(s, S->ev_hready[b], 0);
             }
-            run_any(gdst, gr.n, P.stride, M.bounds + gr.b_off, S->h_bounds + gr.b_off, gr.r0);
+            const auto first_st = staged.begin() + gr.first;
+            if (std::none_of(first_st, first_st + gr.n, [](const Staged& st) { return st.hip; })) {
+                run_any(gdst, gr.n, P.stride, M.bounds + gr.b_off, S->h_bounds + gr.b_off, gr.r0);
+            } else {
+                const int* bounds = S->h_bounds + gr.b_off;
+                const int* device_bounds = M.bounds + gr.b_off;
+                const auto native = [&](int i, int end) {
+                    run_any(gdst + size_t(i) * P.stride, end - i, P.stride, device_bounds + i, bounds + i, gr.r0);
+                };
+                for (int block = 0; block < gr.n;) {
+                    // Reserve precisely the window run_set / run_set_q would use.
+                    // Splitting a mixed group must not change the sum over top-k.
+                    int end = block + 1;
+                    const bool heavy = use_blas && bounds[end] - bounds[block] >= blas_rows;
+                    while (!heavy && end < gr.n && bounds[end + 1] - bounds[block] <= W &&
+                           (!use_blas || bounds[end + 1] - bounds[end] < blas_rows)) ++end;
+                    const int origin = place(gr.r0 + bounds[block], bounds[end] - bounds[block]);
+                    reserved = true;
+                    for (int i = block; i < end;) {
+                        if (!first_st[i].hip) {
+                            int j = i + 1;
+                            while (j < end && !first_st[j].hip) ++j;
+                            native(i, j);
+                            i = j;
+                            continue;
+                        }
+                        float* target = M.OUTP + size_t(origin + bounds[i] - bounds[block]) * E;
+                        const int expert_rows = bounds[i + 1] - bounds[i];
+                        if (first_st[i].check) native(i, i + 1);
+                        int left = expert_rows, worst_row = -1;
+                        double worst_rel = 0;
+                        while (left) {
+                            if (tile_index >= tiles.size()) {
+                                err = "HIP prefill exhausted tiles before the expert ended";
+                                return false;
+                            }
+                            if (hip_job.valid() && !hip_job.get()) {
+                                err = hip_error;
+                                return false;
+                            }
+                            const auto& tile = tiles[tile_index];
+                            const int n = std::min(left, tile.bounds.back() - tile_read);
+                            const int row = expert_rows - left;
+                            if (hip_check_all && !tile.matches(tile_read, il * NE + first_st[i].e,
+                                                               gr.r0 + bounds[i] + row, n)) {
+                                err = "HIP prefill tile/order mismatch, layer " + std::to_string(il) +
+                                      " expert " + std::to_string(first_st[i].e) + " row " + std::to_string(row);
+                                return false;
+                            }
+                            const float* result = hip_buf.output + size_t(tile_read) * E;
+                            const int sample = first_st[i].check ? (hip_check_all ? n : (row == 0 ? 1 : 0)) : 0;
+                            if (sample) {
+                                const size_t values = size_t(sample) * E;
+                                hip_reference_rows.resize(values);
+                                hip_reference_row_bytes += values * sizeof(float);
+                                if (!glmfast::cuda_ok(cudaMemcpyAsync(hip_reference_rows.data(), target, values * sizeof(float),
+                                                   cudaMemcpyDeviceToHost, s), "HIP prefill reference rows", err) ||
+                                    !glmfast::cuda_ok(cudaStreamSynchronize(s), "HIP prefill reference fence", err)) return false;
+                                for (int r = 0; r < sample; ++r) {
+                                    double squared = 0, norm = 0;
+                                    for (int j = 0; j < E; ++j) {
+                                        const size_t at = size_t(r) * E + j;
+                                        const double ref = hip_reference_rows[at];
+                                        const double d = double(result[at]) - ref;
+                                        squared += d * d;
+                                        norm += ref * ref;
+                                    }
+                                    const double rel = std::sqrt(squared / std::max(norm, 1e-30));
+                                    if (!std::isfinite(rel) || worst_row < 0 || rel > worst_rel) {
+                                        worst_rel = rel;
+                                        worst_row = row + r;
+                                    }
+                                    if (!std::isfinite(rel)) break;
+                                }
+                                // The shadow control propagates native rows and reports every finite deviation.
+                                if (!std::isfinite(worst_rel) || (!hip_keep_native && worst_rel > 1e-3)) {
+                                    std::fprintf(stderr, "GLM HIP prefill parity failed: layer=%d expert=%d types=%d/%d "
+                                                 "row=%d of %d rel_l2=%.8g tile=%zu tile_start=%d\n",
+                                                 il, first_st[i].e, Ly.gu_type, Ly.d_type, worst_row, expert_rows,
+                                                 worst_rel, tile_index, tile_read);
+                                    err = "GLM HIP prefill output failed numerical parity against CUDA";
+                                    return false;
+                                }
+                            }
+                            if (!hip_keep_native && !glmfast::cuda_ok(cudaMemcpyAsync(target, result, size_t(n) * E * sizeof(float),
+                                              cudaMemcpyHostToDevice, s), "HIP prefill result upload", err)) return false;
+                            if (hip_check_mode == 2) {
+                                // Validate that the CUDA merge actually consumes the AMD bytes
+                                // at this position, before either pinned tile is reused.
+                                const size_t size = size_t(n) * E * sizeof(float);
+                                hip_reference_row_bytes += size;
+                                if (!glmfast::cuda_ok(cudaMemcpyAsync(hip_reference_rows.data(), target, size,
+                                                  cudaMemcpyDeviceToHost, s), "HIP prefill uploaded rows", err) ||
+                                    !glmfast::cuda_ok(cudaStreamSynchronize(s), "HIP prefill uploaded row fence", err)) return false;
+                                if (std::memcmp(hip_reference_rows.data(), result, size) != 0) {
+                                    err = "HIP prefill upload differs at layer " + std::to_string(il) +
+                                          " expert " + std::to_string(first_st[i].e) + " row " + std::to_string(row);
+                                    return false;
+                                }
+                            }
+                            target += size_t(n) * E;
+                            tile_read += n;
+                            left -= n;
+                            if (tile_read == tiles[tile_index].bounds.back()) {
+                                ++tile_index;
+                                tile_read = 0;
+                                // The final event also protects the last upload on error/teardown.
+                                if (!glmfast::cuda_ok(cudaEventRecord(hip_buf.ready, s), "HIP prefill output fence", err) ||
+                                    !launch_tile()) return false;
+                            }
+                        }
+                        if (first_st[i].check)
+                            std::fprintf(stderr, "GLM HIP prefill parity: layer=%d expert=%d types=%d/%d rel_l2=%.8g "
+                                         "row=%d checked=%d\n", il, first_st[i].e, Ly.gu_type, Ly.d_type,
+                                         worst_rel, worst_row, hip_check_all ? expert_rows : 1);
+                        ++i;
+                    }
+                    reserved = false;
+                    block = end;
+                }
+            }
             cudaEventRecord(S->ev_free[b], s);
             S->rows_staged += (uint64_t) gr.nrows;
         }
+        if (tile_index != tiles.size() || tile_read != 0) {
+            err = "HIP prefill row accounting mismatch";
+            return false;
+        }
+        drain.armed = false;
         if (S->stages) {
-            S->ct_staged += (uint64_t) staged.size();
+            S->ct_staged += std::count_if(staged.begin(), staged.end(), [](const Staged& st) { return !st.hip || st.check; });
             if (S->sn > (size_t) ev_base) S->sev_layer.emplace_back(ev_base, (int) S->sn);
         }
         dq.copied.store(std::max(dq.copied.load(), seg_end), std::memory_order_release);   // predicted, never routed
@@ -5775,6 +6103,18 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         S->ct_vram = S->ct_ram = S->ct_disk = S->ct_res = S->ct_res_r = S->ct_staged = S->ct_pre = 0;
         S->ct_cpu_e = S->ct_cpu_r = 0;
         S->ct_plan = S->ct_disk_ms = S->ct_cpu_ms = S->ct_pre_ms = S->ct_hop_in = 0;
+    }
+    if (hip_prefill) {
+        const auto output_bytes = static_cast<unsigned long long>(hip_rows * E * sizeof(float));
+        const auto input_bytes = hip_q8 ? static_cast<unsigned long long>(hip_rows * q8_row_bytes) : output_bytes;
+        std::fprintf(stderr, "GLM HIP prefill: pos=%lld tokens=%d experts=%llu rows=%llu nv_to_host_bytes=%llu "
+                     "host_to_amd_bytes=%llu amd_to_host_bytes=%llu host_to_nv_bytes=%llu "
+                     "amd_bounds_bytes=%llu weight_bytes_avoided_per_link=%llu reference_weight_bytes_per_link=%llu "
+                     "reference_nv_to_host_bytes=%llu q8_input=%d\n",
+                     (long long)p0, T, (unsigned long long)hip_experts, (unsigned long long)hip_rows,
+                     input_bytes, input_bytes, output_bytes, hip_keep_native ? 0ull : output_bytes, (unsigned long long)hip_metadata,
+                     (unsigned long long)hip_avoided, (unsigned long long)hip_reference,
+                     (unsigned long long)hip_reference_row_bytes, int(hip_q8));
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

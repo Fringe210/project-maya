@@ -8,12 +8,49 @@
 #include <vector>
 #include <cmath>
 #include <string>
+#ifdef GLMH_PREFILL_MMQ
+#include "maya/kernels/glm_batch.hpp"
+#include "maya/prefill/moe_mmq.hpp"
+#include <algorithm>
+#include <exception>
+#include <memory>
+#include <mutex>
+namespace mmq = maya::prefill::mmq;
+namespace gb = maya::kernels::glmb;
+
+// Independent stream and scratch: prefill can overlap decode's helper readback of other
+// immutable experts. Every DMA endpoint is allocated by the HIP runtime.
+struct PrefillBatch {
+    cudaStream_t stream = nullptr;
+    void* arena = nullptr;
+    void* pinned = nullptr;
+    float* io = nullptr;
+    float* gate_up = nullptr;
+    void* quantized = nullptr;
+    int32_t* ids = nullptr;
+    int32_t* bounds = nullptr;
+    int32_t* host_bounds = nullptr;
+    int capacity = 0;
+    std::unique_ptr<mmq::Context> context;
+    ~PrefillBatch() {
+        if (stream) cudaStreamSynchronize(stream);
+        context.reset();
+        if (arena) cudaFree(arena);
+        if (pinned) cudaFreeHost(pinned);
+        if (stream) cudaStreamDestroy(stream);
+    }
+};
+#endif
 namespace gf=maya::kernels::glmf;
 static const char* glmh_env(const char* name, const char* legacy) {
     if (const char* value = std::getenv(name)) return value;
     return std::getenv(legacy);
 }
 struct glmh {
+#ifdef GLMH_PREFILL_MMQ
+ std::mutex prefill_mutex;
+ std::unique_ptr<PrefillBatch> batch;
+#endif
  int device,dim,ff; cudaStream_t stream=nullptr;
  unsigned char* pool=nullptr; size_t capacity=0,used=0;
  struct Slot {size_t offset=0,bytes=0;};std::vector<Slot> slots;
@@ -137,6 +174,151 @@ int glmh_compute(glmh* h,int gu,int down,size_t down_off,float limit,int n,const
  for(int i=0;i<h->dim;++i)if(!std::isfinite(h->hout[i]))return fail(err,cap,"GLM HIP: nonfinite result");
  std::memcpy(out,h->hout,bytes);return 0;
 }
+int glmh_prefill_supported(glmh* h, int gu, int down) {
+#ifdef GLMH_PREFILL_MMQ
+    // The quantized MMQ paths cover all their weight types on whole 256-value blocks.
+    return h && h->pool && h->dim % 256 == 0 && h->ff % 256 == 0 && h->ff <= h->dim &&
+           mmq::supported(gu) && mmq::supported(down);
+#else
+    return 0;
+#endif
+}
+
+#ifdef GLMH_PREFILL_MMQ
+static bool prefill_room(glmh* h, int rows, char* err, size_t cap) {
+    if (h->batch && h->batch->capacity >= rows) return true;
+    int n = 64;
+    while (n < rows) n *= 2;
+    auto next = std::make_unique<PrefillBatch>();
+    const size_t io = size_t(n) * h->dim * sizeof(float);
+    const size_t gu = size_t(n) * 2 * h->ff * sizeof(float);
+    const size_t quantized = std::max(mmq::q8_bytes(n, h->dim), mmq::q8_bytes(n, h->ff));
+    const size_t ids = size_t(n + mmq::IDS_PAD) * sizeof(int32_t);
+    const size_t bounds = size_t(n + 1) * sizeof(int32_t);
+    const auto align = [](size_t bytes) { return (bytes + 255) & ~size_t(255); };
+    const size_t arena_bytes = align(io) + align(gu) + align(quantized) + align(ids) + bounds;
+    if (!ck(cudaStreamCreateWithFlags(&next->stream, cudaStreamNonBlocking), err, cap) ||
+        !ck(cudaMalloc(&next->arena, arena_bytes), err, cap) ||
+        !ck(cudaHostAlloc(&next->pinned, io + bounds, cudaHostAllocDefault), err, cap)) return false;
+    auto* p = static_cast<unsigned char*>(next->arena);
+    next->io = reinterpret_cast<float*>(p);
+    next->gate_up = reinterpret_cast<float*>(p += align(io));
+    next->quantized = p += align(gu);
+    next->ids = reinterpret_cast<int32_t*>(p += align(quantized));
+    next->bounds = reinterpret_cast<int32_t*>(p += align(ids));
+    next->host_bounds = reinterpret_cast<int32_t*>(static_cast<unsigned char*>(next->pinned) + io);
+    next->context = std::make_unique<mmq::Context>();
+    mmq::iota(next->ids, n + mmq::IDS_PAD, next->stream);
+    next->capacity = n;
+    h->batch = std::move(next);
+    return true;
+}
+#endif
+
+static int prefill_impl(glmh* h, int gu, int down, size_t down_off, float limit, int groups,
+                        const int* keys, const int* bounds, int rows, const void* x, bool input_q8,
+                        float* out, char* err, size_t cap) {
+#ifdef GLMH_PREFILL_MMQ
+    if (!glmh_prefill_supported(h, gu, down) || !keys || !bounds || !x || !out ||
+        rows < 1 || rows > GLMH_PREFILL_MAX_ROWS || groups < 1 || groups > rows ||
+        bounds[0] != 0 || bounds[groups] != rows || !(limit >= 0.0f))
+        return fail(err, cap, "GLM HIP prefill: invalid geometry or batch");
+    const size_t gu_bytes = mmq::matrix_bytes(gu, 2 * h->ff, h->dim);
+    const size_t down_bytes = mmq::matrix_bytes(down, h->dim, h->ff);
+    for (int g = 0; g < groups; ++g) {
+        const int k = keys[g];
+        if (bounds[g] >= bounds[g + 1] || k < 0 || size_t(k) >= h->slots.size())
+            return fail(err, cap, "GLM HIP prefill: invalid group");
+        const size_t available = h->slots[k].bytes;
+        if (gu_bytes > down_off || down_off > available || down_bytes > available - down_off)
+            return fail(err, cap, "GLM HIP prefill: invalid expert weight layout");
+    }
+    if (!ck(cudaSetDevice(h->device), err, cap)) return 1;
+    try {
+        std::lock_guard<std::mutex> lock(h->prefill_mutex);
+        if (!prefill_room(h, rows, err, cap)) return 1;
+        auto& b = *h->batch;
+        // On a failed enqueue the GPU may still be using the scratch and mapped host buffers.
+        struct Drain {
+            cudaStream_t stream;
+            ~Drain() { if (stream) cudaStreamSynchronize(stream); }
+        } drain{b.stream};
+        const size_t io = size_t(rows) * h->dim * sizeof(float);
+        const size_t bounds_bytes = size_t(groups + 1) * sizeof(int32_t);
+        const size_t input_bytes = input_q8 ? size_t(rows) * (h->dim / 128) * mmq::q8_block_bytes() : io;
+        void* input_device = input_q8 ? b.quantized : b.io;
+        std::memcpy(b.pinned, x, input_bytes);
+        std::memcpy(b.host_bounds, bounds, bounds_bytes);
+        if (!ck(cudaMemcpyAsync(input_device, b.pinned, input_bytes, cudaMemcpyHostToDevice, b.stream), err, cap) ||
+            !ck(cudaMemcpyAsync(b.bounds, b.host_bounds, bounds_bytes, cudaMemcpyHostToDevice, b.stream),
+                err, cap)) return 1;
+
+        const int refused = mmq::launch_errors(), batch_errors = gb::launch_errors();
+        auto multiply = [&](bool gate_up) {
+            mmq::Product p;
+            p.type = gate_up ? gu : down;
+            p.w_rows = gate_up ? 2 * h->ff : h->dim;
+            p.w_cols = gate_up ? h->dim : h->ff;
+            p.ld_dst = p.w_rows;
+            p.n = 1;
+            p.xq = b.quantized;
+            p.total_rows = rows;
+            p.ids = b.ids;
+            p.dst = gate_up ? b.gate_up : b.io;
+            // The pool packs arbitrary expert offsets. One product per key accesses its native
+            // weights directly; absolute bounds index the shared activation and output rows.
+            p.expert_bytes = gate_up ? gu_bytes : down_bytes;
+            for (int g = 0; g < groups; ++g) {
+                p.w = h->pool + h->slots[keys[g]].offset + (gate_up ? 0 : down_off);
+                p.bounds = b.bounds + g;
+                p.max_rows = bounds[g + 1] - bounds[g];
+                b.context->run(p, b.stream);
+            }
+        };
+        if (input_q8) {
+            // Omitted column padding and the MMQ overread guard follow all live blocks in block-major order.
+            auto* padding = static_cast<unsigned char*>(b.quantized) + input_bytes;
+            if (!ck(cudaMemsetAsync(padding, 0, mmq::q8_bytes(rows, h->dim) - input_bytes, b.stream), err, cap)) return 1;
+        } else {
+            mmq::quantize(b.io, nullptr, b.quantized, gu, h->dim, h->dim, rows, b.stream);
+        }
+        multiply(true);
+        gb::swiglu_rows(b.gate_up, b.gate_up, rows, h->ff, limit, b.stream, 2 * h->ff);
+        mmq::quantize(b.gate_up, nullptr, b.quantized, down, h->ff, 2 * h->ff, rows, b.stream);
+        multiply(false);
+        if (mmq::launch_errors() != refused || gb::launch_errors() != batch_errors)
+            return fail(err, cap, "GLM HIP prefill: a grouped expert kernel failed");
+        if (!ck(cudaGetLastError(), err, cap) ||
+            !ck(cudaMemcpyAsync(b.pinned, b.io, io, cudaMemcpyDeviceToHost, b.stream), err, cap) ||
+            !ck(cudaStreamSynchronize(b.stream), err, cap)) return 1;
+        drain.stream = nullptr;
+        const float* result = static_cast<const float*>(b.pinned);
+        if (!std::all_of(result, result + size_t(rows) * h->dim, [](float v) { return std::isfinite(v); }))
+            return fail(err, cap, "GLM HIP prefill: nonfinite result");
+        std::memcpy(out, result, io);
+        return 0;
+    } catch (const std::exception& e) {
+        return fail(err, cap, e.what());
+    } catch (...) {
+        return fail(err, cap, "GLM HIP prefill: unknown failure");
+    }
+#else
+    return fail(err, cap, "GLM HIP prefill: MMQ unavailable in this build");
+#endif
+}
+
+int glmh_prefill(glmh* h, int gu, int down, size_t down_off, float limit, int groups,
+                 const int* keys, const int* bounds, int rows, const float* x, float* out,
+                 char* err, size_t cap) {
+    return prefill_impl(h, gu, down, down_off, limit, groups, keys, bounds, rows, x, false, out, err, cap);
+}
+
+int glmh_prefill_q8(glmh* h, int gu, int down, size_t down_off, float limit, int groups,
+                    const int* keys, const int* bounds, int rows, const void* xq, float* out,
+                    char* err, size_t cap) {
+    return prefill_impl(h, gu, down, down_off, limit, groups, keys, bounds, rows, xq, true, out, err, cap);
+}
+
 int glmh_read_bytes(glmh* h,int key,size_t off,size_t bytes,void* out,char* err,size_t cap){
  if(!h||!out||!bytes||key<0||(size_t)key>=h->slots.size()||!h->slots[key].bytes||off>h->slots[key].bytes||bytes>h->slots[key].bytes-off)return fail(err,cap,"GLM HIP: invalid expert readback");
  if(!ck(cudaSetDevice(h->device),err,cap))return 1;

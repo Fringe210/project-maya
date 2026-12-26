@@ -98,6 +98,19 @@ public:
     bool hip() const { return hip_ != nullptr; }
     static void set_hip_test_fail(bool value) { hip_test_fail_.store(value); }
     bool read_hip_bytes(int key,size_t off,size_t bytes,void* out,std::string& err);
+    bool hip_prefill_available() const;
+    bool hip_prefill_q8_available() const;
+    bool hip_prefill_supported(int gu_type, int down_type) const;
+    /// Synchronous on the caller's worker thread. Each group is one resident expert, with rows in
+    /// [bounds[g], bounds[g+1]). x and out are contiguous host float arrays [rows, n_embd].
+    /// Outputs are unweighted so the primary can combine them in the original routing order.
+    bool hip_prefill_rows(int gu_type, int down_type, size_t down_off, float limit, int groups,
+                          const int* keys, const int* bounds, int rows, const float* x, float* out,
+                          std::string& err);
+    /// Same groups and output, with gu_type's packed MMQ q8_1 input blocks in [n_embd / 128][rows] order.
+    bool hip_prefill_q8_rows(int gu_type, int down_type, size_t down_off, float limit, int groups,
+                             const int* keys, const int* bounds, int rows, const void* xq, float* out,
+                             std::string& err);
     void forget_host_backing();
     bool read_hip_q8(int n,void* xq,void* hq,std::string& err);
     bool hip_failed() const { return hip_failed_; }
@@ -206,6 +219,10 @@ public:
     }
 
 private:
+    template<class Input, class Submit>
+    bool submit_hip_prefill(Submit submit, int gu_type, int down_type, size_t down_off, float limit, int groups,
+                            const int* keys, const int* bounds, int rows, const Input* x, float* out,
+                            std::string& err);
     std::unique_ptr<GlmHipHelper> hip_;
     std::atomic<bool> hip_failed_{false};
     static std::atomic<bool> hip_enabled_;

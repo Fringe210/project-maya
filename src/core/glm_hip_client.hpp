@@ -23,6 +23,9 @@ struct GlmHipHelper {
     decltype(&glmh_close) close = nullptr;
     decltype(&glmh_read_q8) read_q8 = nullptr;
     decltype(&glmh_read_bytes) read_bytes = nullptr;
+    decltype(&glmh_prefill_supported) prefill_supported = nullptr;
+    decltype(&glmh_prefill) prefill = nullptr;
+    decltype(&glmh_prefill_q8) prefill_q8 = nullptr;
     bool load(const std::string& path, std::string& err) {
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
         const char* bin=std::getenv("STRATA_GLM_HIP_HELPER_BIN");
@@ -41,6 +44,10 @@ struct GlmHipHelper {
         close=(decltype(close))GetProcAddress(mod,"glmh_close");
         read_q8=(decltype(read_q8))GetProcAddress(mod,"glmh_read_q8");
         read_bytes=(decltype(read_bytes))GetProcAddress(mod,"glmh_read_bytes");
+        // Optional extensions to ABI v1. Decode and staged prefill also work with an older DLL.
+        prefill_supported = reinterpret_cast<decltype(prefill_supported)>(GetProcAddress(mod, "glmh_prefill_supported"));
+        prefill = reinterpret_cast<decltype(prefill)>(GetProcAddress(mod, "glmh_prefill"));
+        prefill_q8 = reinterpret_cast<decltype(prefill_q8)>(GetProcAddress(mod, "glmh_prefill_q8"));
         if (!open || !reserve || !upload || !compute || !close) { err="GLM HIP helper ABI incomplete"; return false; }
         return true;
 #else
